@@ -1,7 +1,7 @@
 (examples_overview)=
 # Which example should I run?
 
-Last updated: 12/18/2026
+Last updated: 12/26/2026
 
 {doc}`../start/models` is the full catalogue: every supported model with its
 architecture, trainers, example scripts, and hardware requirements. This page
@@ -15,7 +15,7 @@ kept up to date with every recipe.
 | Goal | Start with |
 |---|---|
 | Validate the stack end-to-end on the smallest setup | [SD3.5 FlowGRPO quickstart](../start/flowgrpo_quickstart.md) — 3 GPUs, LoRA, OCR reward |
-| Production image RL on a strong open model | [Qwen-Image FlowGRPO (LoRA, V1)](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image/README.md) — see the [Qwen-Image notes](../start/models.md#qwen-image) |
+| Production image RL on a strong open model | [Qwen-Image FlowGRPO (LoRA, V1 sync, 4 GPUs)](qwen_image/flowgrpo_trainer_qwen_image.md#quick-start) — see the [Qwen-Image notes](../start/models.md#qwen-image) |
 | Compare policy-gradient variants on the same task | [FlowDPPO](flowdppo_trainer.md), [GRPO-Guard](grpoguard_trainer.md), [MixGRPO](mixgrpo_trainer.md), [DanceGRPO](dancegrpo_trainer.md), [FlowGRPO](flowgrpo_trainer.md) |
 | DanceGRPO on FLUX.1-dev (NPU) | [FLUX.1-dev DanceGRPO](flux1/dancegrpo_trainer_flux1.md) — full-parameter, HPSv2 reward |
 | Offline or non-policy-gradient objectives | [Diffusion-DPO](dpo_trainer.md), [DiffusionNFT](diffusionnft_trainer.md) |

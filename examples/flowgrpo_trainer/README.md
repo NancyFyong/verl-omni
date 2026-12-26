@@ -1,10 +1,12 @@
 # FlowGRPO Trainer
 
-Last updated: 12/19/2026
+Last updated: 12/26/2026
 
-This example shows how to post-train `Qwen-Image` with FlowGRPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
-
-For the full installation and quickstart guide, see [Quickstart: FlowGRPO training on OCR dataset](../../docs/start/flowgrpo_quickstart.md). For algorithm details and rule-based reward training (e.g. JPEG incompressibility), see [Algorithms - Flow-GRPO](../../docs/algo/flowgrpo.md).
+FlowGRPO uses rewards to train a diffusion model to follow prompts. This guide
+prepares the OCR data and models for Qwen-Image. For your first run, choose
+[Qwen-Image LoRA on four GPUs](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#quick-start)
+or the [three-GPU SD3.5 quickstart](../../docs/start/flowgrpo_quickstart.md).
+See [Flow-GRPO](../../docs/algo/flowgrpo.md) for the algorithm and rule-based rewards.
 
 ## Installation
 
@@ -13,8 +15,6 @@ Follow the [installation guide](../../docs/start/install.md) to set up the base 
 ```bash
 uv pip install -e ".[ocr]"
 ```
-
-The provided script is configured for a single node with `4` GPUs.
 
 ## Prepare the dataset
 
@@ -38,73 +38,25 @@ This produces:
 
 ## Prepare the models
 
-**Policy model (Qwen-Image):** the script uses the Hugging Face Hub ID `Qwen/Qwen-Image` directly — no manual download is required. Hugging Face will cache the weights automatically on first run. To use a local copy instead, edit the `model_name` variable in the script directly.
+The Qwen-Image LoRA scripts load the policy (`Qwen/Qwen-Image`) and OCR judge
+(`Qwen/Qwen3-VL-8B-Instruct`) from the Hugging Face Hub by default. To use local
+weights, append these overrides to the launch command instead of editing the script:
 
-**Reward model (Qwen3-VL-8B-Instruct):** the script defaults to the Hugging Face Hub ID `Qwen/Qwen3-VL-8B-Instruct`, so no manual download is required — Hugging Face will cache it automatically on first run. To use a local copy instead, edit the `reward_model_name` variable in the script directly.
+- Policy: `actor_rollout_ref.model.path=/path/to/Qwen-Image`.
+- V1 OCR judge: `reward.models.ocr.model_path=/path/to/Qwen3-VL-8B-Instruct`.
+- V0 OCR judge: `reward.reward_model.model_path=/path/to/Qwen3-VL-8B-Instruct`.
 
 ## Run training
 
-Launch the example from the repository root. The default is the V1 trainer
-(TransferQueue + ReplayBuffer, sync mode; `trainer.use_v1=true` since v0.3.0):
-
-```bash
-bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh
-```
-
-The legacy v0 script below is **deprecated** (a `DeprecationWarning` is emitted
-at launch) and remains only until the v0 trainer is removed:
-
-```bash
-bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora.sh
-```
-
-GPU training defaults to matched kernels FA3 in config (`attn_backend: _flash_3_varlen_hub`;
-`rollout_attn_backend: FLASH_ATTN_3_HUB`). Missing FA3 deps fail fast; install them or
-switch to native/`TORCH_SDPA` explicitly.
-
-Optional KL loss tuning:
-
-- `actor_rollout_ref.actor.use_kl_loss=True`
-- `actor_rollout_ref.actor.kl_loss_coef=0.001`
-
-The deprecated v0 script runs `python3 -m verl_omni.trainer.main_diffusion` with:
-
-- `algorithm.adv_estimator=flow_grpo`
-- `actor_rollout_ref.model.path=Qwen/Qwen-Image`
-- `actor_rollout_ref.model.lora_rank=64`
-- `actor_rollout_ref.model.lora_alpha=128`
-- `actor_rollout_ref.rollout.name=vllm_omni`
-- `reward.custom_reward_function.name=compute_score_ocr`
-- `trainer.n_gpus_per_node=4`
-
-The V1 script uses `python3 -m verl_omni.trainer.main_diffusion_v1` with the same
-model/LoRA/reward knobs plus `trainer.use_v1=true` and `trainer.v1.trainer_mode=sync`
-(both defaults since v0.3.0),
-including the v0 micro-batch sizes: between phases the v1 trainer sleeps the rollout
-engine, and a vllm-omni level-1 sleep offloads the whole pipeline (transformer + text
-encoder + VAE) to pinned host memory, so the actor update runs next to only a few GB
-of engine skeleton instead of ~55GB of resident weights. Both micro-batch knobs are
-env-overridable (`PPO_MICRO_BATCH_SIZE`, `LOG_PROB_MICRO_BATCH_SIZE`) if you colocate
-other tenants on the same GPUs. Each sleeping replica pins ~55GB of host RAM
-(220GB total for the four TP=1 replicas of this recipe).
+Follow the [Qwen-Image quick start](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#quick-start)
+to run and verify one V1 sync update. For optional KL regularization, append
+`actor_rollout_ref.actor.use_kl_loss=True actor_rollout_ref.actor.kl_loss_coef=0.001`.
 
 ## Logging
 
-W&B logging is enabled by default in the example script:
-
-```bash
-export WANDB_API_KEY=<your_wandb_api_key>
-```
-
-The script sets:
-
-```bash
-trainer.logger='["console", "wandb"]'
-trainer.project_name=flow_grpo
-trainer.experiment_name=qwen_image_ocr_lora
-```
-
-Override these values on the command line if you want to log under a different project or run name.
+The regular CUDA LoRA run logs to the console and W&B. Authenticate with W&B
+before launch or append `'trainer.logger=[console]'` for local logging. Override
+`trainer.project_name` and `trainer.experiment_name` to separate runs.
 
 ### Diffusion-specific metrics
 
@@ -112,28 +64,12 @@ See the [Metrics Documentation](../../docs/start/metrics.md) for a full descript
 
 ## Variants
 
-All example scripts in this directory:
-
 ### Qwen-Image
 
-| Variant | Script | GPUs | Notes |
-|---------|--------|------|-------|
-| LoRA (v0, deprecated) | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora.sh` | 4×GPU | Standard LoRA FlowGRPO + OCR reward |
-| LoRA (V1 sync) | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh` | 4×GPU | V1 trainer (`main_diffusion_v1`, TransferQueue + ReplayBuffer) |
-| LoRA + async reward | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_async_reward.sh` | 5×GPU | Dedicated GPU pool for reward model |
-| LoRA + SP=2 | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_sp2.sh` | 4×GPU | Ulysses sequence parallelism |
-| LoRA + FA3 | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_fsdp2_fa3.sh` | 4×GPU | FSDP2 with FlashAttention 3 |
-| LoRA + rollout corr | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_rollout_corr.sh` | 4×GPU | Bypass old-log-prob recompute |
-| LoRA + multi-node | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_multi_node.sh` | 2×4 GPU | Horizontal scaling across nodes |
-| LoRA + NPU | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_npu.sh` | 8×NPU | Ascend NPU LoRA training |
-| Full model | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr.sh` | 4×H200 | Non-CFG full-weight training |
-| Full + FSDP2 64-card | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_fsdp2_64cards.sh` | 64×GPU | Large-scale FSDP2 |
-| Full + VeOmni | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh` | 64×H100 | VeOmni engine backend |
-| Full + VeOmni 64-card | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni_64cards.sh` | 64×GPU | VeOmni at scale |
-| Full + H200 MFU opt | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_h200_mfu_optimized.sh` | H200 | MFU-optimized config |
-| Full + NPU | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_npu.sh` | 16×NPU | Ascend NPU full model |
-| HTTP reward server | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_reward_server.sh` | 4×GPU | External HTTP OCR reward service |
-| Multi-reward | `examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_multi_reward.sh` | 4×GPU | Multiple reward functions combined |
+For text-to-image OCR training, choose an engine, platform and device count
+in the [recipe support matrix](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#recipe-support-matrix).
+Check the [feature support matrix](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#feature-support-matrix)
+before combining options such as sequence parallelism and timestep staging.
 
 ### Stable Diffusion 3.5 Medium
 
@@ -176,23 +112,9 @@ Sibling directories with their own READMEs:
 
 ### Engine backends
 
-The diffusion trainer defaults to **FSDP2**. To use [VeOmni](https://github.com/ByteDance-Seed/VeOmni) instead, follow the [VeOmni install instructions](../../docs/start/install.md#optional-engine-backends), then run the VeOmni counterpart:
-
-```bash
-bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_veomni.sh
-```
-
-`run_qwen_image_ocr_veomni.sh` mirrors `run_qwen_image_ocr.sh` and differs only in engine-selection overrides:
-
-| Override | FSDP2 (default) | VeOmni |
-|---|---|---|
-| `diffusion/model_engine=` | _(unset; uses `dp_diffusion`)_ | `veomni_diffusion` |
-| `actor_rollout_ref.actor.strategy=` | `fsdp2` | `veomni` |
-| Actor engine config block | `actor.fsdp_config.*` | `actor.veomni_config.*` |
-| Sequence-parallel field | `fsdp_config.ulysses_sequence_parallel_size` | `veomni_config.ulysses_parallel_size` |
-| Ref engine config block | `ref.fsdp_config.*` | `ref.veomni_config.*` |
-
-Do not mix `fsdp_config` and `veomni_config` overrides — `diffusion/model_engine=...` selects the schema, and overrides for the other engine are rejected.
+See [engine setup](../../docs/start/engine_backends.md) for installation and
+the Qwen-Image notes for [FSDP and FSDP2](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#fsdp-and-fsdp2)
+or [VeOmni](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#veomni).
 
 ## Performance
 
