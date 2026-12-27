@@ -75,7 +75,7 @@ if [[ $TORCH_BACKEND == rocm ]]; then
         ++ray_kwargs.ray_init.num_gpus="$N_GPUS"
     )
 elif [[ $TORCH_BACKEND == cuda ]]; then
-    export CUDA_VISIBLE_DEVICES=$(seq -s, 0 $((N_GPUS - 1)))
+    export CUDA_VISIBLE_DEVICES=$(seq 0 $((N_GPUS - 1)) | paste -sd, -)
 fi
 if (( PREFERENCE_SCORER_GPU < N_GPUS )); then
     echo "PREFERENCE_SCORER_GPU=$PREFERENCE_SCORER_GPU must not be one of the $N_GPUS trainer GPUs" >&2
@@ -100,7 +100,7 @@ mkdir -p "$output_dir/checkpoints"
 
 lora_warmstart_arg=()
 if [[ -n "${LORA_WARMSTART_PATH:-}" ]]; then
-    lora_warmstart_arg=(actor_rollout_ref.model.lora_adapter_path=$LORA_WARMSTART_PATH)
+    lora_warmstart_arg=("actor_rollout_ref.model.lora_adapter_path=$LORA_WARMSTART_PATH")
 fi
 
 ${VERL_OMNI_ENTRY:-python3 -m verl_omni.trainer.main_diffusion} \
@@ -129,7 +129,7 @@ ${VERL_OMNI_ENTRY:-python3 -m verl_omni.trainer.main_diffusion} \
     actor_rollout_ref.model.enable_gradient_checkpointing=False \
     actor_rollout_ref.model.lora_rank=66 \
     actor_rollout_ref.model.lora_alpha=132 \
-    "${lora_warmstart_arg[@]}" \
+    ${lora_warmstart_arg[@]+"${lora_warmstart_arg[@]}"} \
     actor_rollout_ref.model.policy_state_adapters='["default","old"]' \
     actor_rollout_ref.model.target_modules='["to_q","to_k","to_v","to_out.0","ff.net.0.proj","ff.net.2"]' \
     actor_rollout_ref.model.fsdp_layer_prefixes="['transformer_blocks.','token_refiner.refiner_blocks.']" \
@@ -215,5 +215,5 @@ ${VERL_OMNI_ENTRY:-python3 -m verl_omni.trainer.main_diffusion} \
     trainer.test_freq=10 \
     trainer.total_epochs=15 \
     trainer.total_training_steps="$TOTAL_TRAINING_STEPS" \
-    "${RAY_GPU_ARGS[@]}" \
+    ${RAY_GPU_ARGS[@]+"${RAY_GPU_ARGS[@]}"} \
     "$@"

@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Bagel LoRA RL, vllm_omni rollout (FlowGRPO)
 #
 # Prerequisite: preprocess the OCR dataset for BAGEL:
@@ -5,6 +6,7 @@
 #       --model_path ~/models/ByteDance-Seed/BAGEL-7B-MoT \
 #       --input_dir ~/data/ocr \
 #       --output_dir ~/data/ocr/bagel
+set -eo pipefail
 set -x
 
 # Set WORKSPACE to any writable directory; defaults to $HOME
@@ -19,30 +21,42 @@ model_name=~/models/ByteDance-Seed/BAGEL-7B-MoT
 reward_model_name=Qwen/Qwen3-VL-8B-Instruct
 reward_function_path=verl_omni/utils/reward_score/genrm_ocr.py
 
-NUM_GPUS_ACTOR_ROLLOUT_REWARD=4
+NUM_GPUS_ACTOR_ROLLOUT_REWARD=${NUM_GPUS_ACTOR_ROLLOUT_REWARD:-4}
 ROLLOUT_TP=1
 REWARD_TP=4
+
+if ! [[ $NUM_GPUS_ACTOR_ROLLOUT_REWARD =~ ^[1-9][0-9]*$ ]] || (( NUM_GPUS_ACTOR_ROLLOUT_REWARD % REWARD_TP )); then
+    echo "NUM_GPUS_ACTOR_ROLLOUT_REWARD must be a positive multiple of REWARD_TP." >&2
+    exit 1
+fi
 
 ENGINE=vllm_omni
 REWARD_ENGINE=vllm
 
+device_args=()
+if [[ ${FLOWGRPO_DEVICE:-cuda} == cuda ]]; then
+    device_args+=(
+        actor_rollout_ref.model.lora.merge=True
+        trainer.logger='["console", "wandb"]'
+    )
+fi
 
 python3 -m verl_omni.trainer.main_diffusion \
+    "${device_args[@]}" \
     trainer.use_v1=false \
-    data.train_files=$ocr_train_path \
-    data.val_files=$ocr_test_path \
+    "data.train_files=$ocr_train_path" \
+    "data.val_files=$ocr_test_path" \
     data.train_batch_size=32 \
     data.max_prompt_length=256 \
     data.trust_remote_code=True \
     algorithm.global_std=False \
-    actor_rollout_ref.model.path=$model_name \
-    actor_rollout_ref.model.tokenizer_path=$model_name \
+    "actor_rollout_ref.model.path=$model_name" \
+    "actor_rollout_ref.model.tokenizer_path=$model_name" \
     +actor_rollout_ref.model.architecture=OmniBagelForConditionalGeneration \
     actor_rollout_ref.model.trust_remote_code=True \
     actor_rollout_ref.model.lora_rank=64 \
     actor_rollout_ref.model.lora_alpha=128 \
     actor_rollout_ref.model.lora_dtype=float32 \
-    actor_rollout_ref.model.lora.merge=True \
     actor_rollout_ref.model.target_modules="['q_proj_moe_gen','k_proj_moe_gen','v_proj_moe_gen','o_proj_moe_gen','mlp_moe_gen.gate_proj','mlp_moe_gen.up_proj','mlp_moe_gen.down_proj']" \
     actor_rollout_ref.model.fsdp_layer_prefixes="['layers.']" \
     actor_rollout_ref.actor.optim.lr=1e-4 \
@@ -54,8 +68,8 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16 \
     actor_rollout_ref.actor.diffusion_loss.clip_ratio=1e-5 \
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=16 \
-    actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
-    actor_rollout_ref.rollout.name=$ENGINE \
+    "actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP" \
+    "actor_rollout_ref.rollout.name=$ENGINE" \
     actor_rollout_ref.rollout.n=16 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / ROLLOUT_TP)) \
     actor_rollout_ref.rollout.load_format=safetensors \
@@ -68,23 +82,23 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.algo.sde_window_range="[0,7]" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=50 \
     actor_rollout_ref.rollout.val_kwargs.algo.noise_level=0.0 \
-    +actor_rollout_ref.rollout.engine_kwargs.vllm_omni.deploy_config=$BAGEL_DEPLOY_CONFIG \
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm_omni.deploy_config=$BAGEL_DEPLOY_CONFIG" \
     actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=16 \
     reward.num_workers=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP)) \
     reward.reward_model.enable=True \
-    reward.reward_model.model_path=$reward_model_name \
-    reward.reward_model.rollout.name=$REWARD_ENGINE \
-    reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP \
-    reward.custom_reward_function.path=$reward_function_path \
+    "reward.reward_model.model_path=$reward_model_name" \
+    "reward.reward_model.rollout.name=$REWARD_ENGINE" \
+    "reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP" \
+    "reward.custom_reward_function.path=$reward_function_path" \
     reward.custom_reward_function.name=compute_score_ocr \
-    trainer.logger='["console", "wandb"]' \
     trainer.project_name=flow_grpo \
     trainer.experiment_name=bagel_ocr_lora \
     trainer.log_val_generations=8 \
     trainer.val_before_train=False \
-    trainer.n_gpus_per_node=$NUM_GPUS_ACTOR_ROLLOUT_REWARD \
+    "trainer.n_gpus_per_node=$NUM_GPUS_ACTOR_ROLLOUT_REWARD" \
     trainer.nnodes=1 \
     trainer.save_freq=30 \
     trainer.test_freq=30 \
     trainer.total_epochs=15 \
-    trainer.total_training_steps=300 "$@"
+    trainer.total_training_steps=300 \
+    "$@"

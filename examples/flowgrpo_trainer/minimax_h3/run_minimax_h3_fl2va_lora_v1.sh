@@ -5,6 +5,7 @@
 # `verl_omni.trainer.main_diffusion_v1` with `trainer.use_v1=true` and
 # `trainer.v1.trainer_mode=sync`. TransferQueue is enabled by the runner;
 # model, LoRA, reward, pipeline, and CPS FlowGRPO knobs match the V0 recipe.
+set -eo pipefail
 set -x
 
 export WANDB_MODE=${WANDB_MODE:-online}
@@ -17,14 +18,20 @@ IMAGEBIND_MODEL_PATH=${IMAGEBIND_MODEL_PATH:-.checkpoints/imagebind_huge.pth}
 ACTOR_CONFIG_PATH=${ACTOR_CONFIG_PATH:-$(dirname "$MODEL_PATH")/transformer}
 NUM_GPUS=${NUM_GPUS:-8}
 ACTOR_SP=${ACTOR_SP:-1}
-if (( ACTOR_SP <= 0 || NUM_GPUS % ACTOR_SP != 0 )); then
-    echo "NUM_GPUS (${NUM_GPUS}) must be a positive multiple of ACTOR_SP ($ACTOR_SP)." >&2
+ROLLOUT_TP=${ROLLOUT_TP:-2}
+for parallelism in NUM_GPUS ROLLOUT_TP ACTOR_SP; do
+    if [[ ! ${!parallelism} =~ ^[1-9][0-9]*$ ]]; then
+        echo "$parallelism must be a positive integer, got '${!parallelism}'." >&2
+        exit 1
+    fi
+done
+if (( NUM_GPUS % ACTOR_SP )); then
+    echo "NUM_GPUS must be divisible by ACTOR_SP." >&2
     exit 1
 fi
-ROLLOUT_TP=${ROLLOUT_TP:-2}
-if ((ROLLOUT_TP <= 0 || NUM_GPUS % ROLLOUT_TP != 0)); then
-  echo "NUM_GPUS ($NUM_GPUS) must be a positive multiple of ROLLOUT_TP ($ROLLOUT_TP)." >&2
-  exit 1
+if (( NUM_GPUS % ROLLOUT_TP )); then
+    echo "NUM_GPUS must be divisible by ROLLOUT_TP." >&2
+    exit 1
 fi
 TEXT_ENCODER_TP=${TEXT_ENCODER_TP:-$ROLLOUT_TP}
 REWARD_DEVICE=${REWARD_DEVICE:-cuda}
@@ -42,7 +49,7 @@ train_path=$DATA_DIR/train.parquet
 test_path=$DATA_DIR/test.parquet
 
 script_path=$(readlink -f "$0")
-script_name=$(basename "$script_path" .sh)
+script_name=${FLOWGRPO_SCRIPT_NAME:-$(basename "$script_path" .sh)}
 repo_root=$(dirname "$script_path")
 while [[ "$repo_root" != "/" && ! -f "$repo_root/LICENSE" ]]; do
     repo_root=$(dirname "$repo_root")
@@ -78,9 +85,20 @@ reward_scorer_args=(
 source "$repo_root/examples/flowgrpo_trainer/reward_overrides.sh" || exit 1
 apply_legacy_reward_overrides "$@"
 
+device_args=()
+if [[ ${FLOWGRPO_DEVICE:-cuda} == cuda ]]; then
+    device_args+=(
+        actor_rollout_ref.model.attn_backend=_flash_3_varlen_hub
+        actor_rollout_ref.rollout.rollout_attn_backend=FLASH_ATTN_3_HUB
+        trainer.project_name=flow_grpo
+        trainer.experiment_name=minimax_h3_fl2va_lora_v1_gpu
+    )
+fi
+
 python3 -m verl_omni.trainer.main_diffusion_v1 \
-    data.train_files=$train_path \
-    data.val_files=$test_path \
+    "${device_args[@]}" \
+    "data.train_files=$train_path" \
+    "data.val_files=$test_path" \
     data.train_batch_size=32 \
     data.val_max_samples=128 \
     data.max_prompt_length=1024 \
@@ -88,11 +106,10 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     data.seed=42 \
     algorithm.adv_estimator=flow_grpo \
     algorithm.global_std=True \
-    actor_rollout_ref.model.path=$MODEL_PATH \
-    actor_rollout_ref.model.config_path=$ACTOR_CONFIG_PATH \
+    "actor_rollout_ref.model.path=$MODEL_PATH" \
+    "actor_rollout_ref.model.config_path=$ACTOR_CONFIG_PATH" \
     actor_rollout_ref.model.algorithm=flow_grpo \
     actor_rollout_ref.model.transformer_subfolder=transformer \
-    actor_rollout_ref.model.attn_backend=_flash_3_varlen_hub \
     actor_rollout_ref.model.enable_gradient_checkpointing=True \
     actor_rollout_ref.model.lora_rank=64 \
     actor_rollout_ref.model.lora_alpha=128 \
@@ -106,29 +123,28 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=1 \
     actor_rollout_ref.actor.use_kl_loss=False \
     actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16 \
-    actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=$ACTOR_SP \
+    "actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size=$ACTOR_SP" \
     actor_rollout_ref.rollout.name=vllm_omni \
-    actor_rollout_ref.rollout.rollout_attn_backend=FLASH_ATTN_3_HUB \
-    actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
-    actor_rollout_ref.rollout.text_encoder_tp_size=$TEXT_ENCODER_TP \
+    "actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP" \
+    "actor_rollout_ref.rollout.text_encoder_tp_size=$TEXT_ENCODER_TP" \
     actor_rollout_ref.rollout.n=8 \
     actor_rollout_ref.rollout.seed=42 \
     actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS / ROLLOUT_TP)) \
     actor_rollout_ref.rollout.max_prompt_embed_length=1024 \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.calculate_log_probs=True \
-    actor_rollout_ref.rollout.pipeline.height=$HEIGHT \
-    actor_rollout_ref.rollout.pipeline.width=$WIDTH \
+    "actor_rollout_ref.rollout.pipeline.height=$HEIGHT" \
+    "actor_rollout_ref.rollout.pipeline.width=$WIDTH" \
     actor_rollout_ref.rollout.pipeline.aspect_ratio=${ASPECT_RATIO} \
-    actor_rollout_ref.rollout.pipeline.num_frames=$NUM_FRAMES \
+    "actor_rollout_ref.rollout.pipeline.num_frames=$NUM_FRAMES" \
     actor_rollout_ref.rollout.pipeline.frame_rate=24 \
-    actor_rollout_ref.rollout.pipeline.num_inference_steps=$INFER_STEPS \
+    "actor_rollout_ref.rollout.pipeline.num_inference_steps=$INFER_STEPS" \
     actor_rollout_ref.rollout.pipeline.true_cfg_scale=1.0 \
     actor_rollout_ref.rollout.pipeline.max_sequence_length=1024 \
     +actor_rollout_ref.rollout.pipeline.output_type=np \
-    actor_rollout_ref.rollout.val_kwargs.pipeline.height=$VAL_HEIGHT \
-    actor_rollout_ref.rollout.val_kwargs.pipeline.width=$VAL_WIDTH \
-    actor_rollout_ref.rollout.val_kwargs.pipeline.num_frames=$NUM_FRAMES \
+    "actor_rollout_ref.rollout.val_kwargs.pipeline.height=$VAL_HEIGHT" \
+    "actor_rollout_ref.rollout.val_kwargs.pipeline.width=$VAL_WIDTH" \
+    "actor_rollout_ref.rollout.val_kwargs.pipeline.num_frames=$NUM_FRAMES" \
     actor_rollout_ref.rollout.val_kwargs.pipeline.frame_rate=24.0 \
     actor_rollout_ref.rollout.val_kwargs.pipeline.num_inference_steps=40 \
     actor_rollout_ref.rollout.val_kwargs.pipeline.true_cfg_scale=1.0 \
@@ -139,7 +155,7 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     actor_rollout_ref.rollout.algo.sde_window_size=3 \
     actor_rollout_ref.rollout.algo.sde_contiguous=True \
     actor_rollout_ref.rollout.algo.sde_window_seed=42 \
-    reward.num_workers=$REWARD_NUM_WORKERS \
+    "reward.num_workers=$REWARD_NUM_WORKERS" \
     reward.reward_model.enable=False \
     reward.reward_manager.name=MultiVisualRewardManager \
     reward.reward_manager.module.path=pkg://verl_omni.reward_loop.reward_manager \
@@ -151,21 +167,20 @@ python3 -m verl_omni.trainer.main_diffusion_v1 \
     '+reward.models.imagebind.executor.model=verl_omni.utils.reward_score.imagebind:ImageBindModel' \
     reward.aggregation=weighted_sum \
     trainer.logger='["console","wandb"]' \
-    trainer.project_name=flow_grpo \
-    trainer.experiment_name=minimax_h3_fl2va_lora_v1_gpu \
-    trainer.default_local_dir=$checkpoint_dir \
-    trainer.validation_data_dir=$output_dir/validation_data \
-    trainer.rollout_data_dir=$output_dir/rollout_data \
+    "trainer.default_local_dir=$checkpoint_dir" \
+    "trainer.validation_data_dir=$output_dir/validation_data" \
+    "trainer.rollout_data_dir=$output_dir/rollout_data" \
     trainer.rollout_data_save_freq=10 \
     trainer.log_val_generations=8 \
     trainer.video_fps=24 \
     trainer.val_before_train=True \
-    trainer.n_gpus_per_node=$NUM_GPUS \
+    "trainer.n_gpus_per_node=$NUM_GPUS" \
     trainer.nnodes=1 \
     trainer.save_freq=10 \
     trainer.max_actor_ckpt_to_keep=1 \
     trainer.test_freq=10 \
     trainer.total_epochs=15 \
-    trainer.total_training_steps=$TOTAL_TRAINING_STEPS \
+    "trainer.total_training_steps=$TOTAL_TRAINING_STEPS" \
     trainer.use_v1=true \
-    trainer.v1.trainer_mode=sync "$@"
+    trainer.v1.trainer_mode=sync \
+    "$@"

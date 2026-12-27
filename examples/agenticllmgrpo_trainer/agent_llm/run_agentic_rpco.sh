@@ -23,7 +23,7 @@ ROLLOUT_N="${ROLLOUT_N:-8}"
 VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-true}"
 
 for count in N_GPUS ROLLOUT_TP TRAIN_BATCH_SIZE PPO_MINI_BATCH_SIZE ROLLOUT_N AGENT_NUM_WORKERS; do
-  if [[ "$count" == AGENT_NUM_WORKERS && ! -v AGENT_NUM_WORKERS ]]; then
+  if [[ "$count" == AGENT_NUM_WORKERS && -z ${AGENT_NUM_WORKERS+x} ]]; then
     continue
   fi
   if [[ ! "${!count}" =~ ^[1-9][0-9]{0,17}$ ]]; then
