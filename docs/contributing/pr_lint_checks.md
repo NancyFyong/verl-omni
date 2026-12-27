@@ -1,6 +1,6 @@
 # PR Lint Checks
 
-Last updated: 12/23/2026.
+Last updated: 12/27/2026.
 
 Apply `ready-for-ci` or any targeted GPU/NPU smoke label (`ci-core`, `ci-e2e-*`,
 `ci-npu*`) to run the `Lint` reusable workflow (`.github/workflows/pr-lint.yml`)
@@ -143,7 +143,7 @@ These rules also apply to Python files under `scripts/` and `tools/`.
 - `CM005`: reject PR, RFC, and issue tracker references in comments, docstrings,
   shell recipes, and documentation; make code and docs self-explanatory.
 
-### Example Recipe Rules (`EX001`–`EX009`)
+### Example Recipe Rules (`EX001`–`EX010`)
 
 - `EX001`, `EX005`, `EX002`: require valid `bash -n` syntax, LF endings, no
   trailing spaces after `\` continuations, `#!/usr/bin/env bash` with `set -e`
@@ -160,6 +160,40 @@ These rules also apply to Python files under `scripts/` and `tools/`.
   secrets/device lists/Ascend `source` paths/private IPs/`cd /...`/host-wide
   `pkill`/`pip install`, and require accelerator variant scripts (`_npu`, `_mlu`,
   `_amd`, `_rocm`) to delegate to an existing sibling GPU recipe.
+
+#### Example READMEs (`EX010`)
+
+Start from the [Qwen-Image page](../examples/qwen_image/flowgrpo_trainer_qwen_image.md).
+The check applies to new training pages and pages that have adopted either
+matrix. It checks the staged or PR tree, not uncommitted files. A launcher
+rename or deletion also checks its README, even when the page did not change.
+
+1. Introduce the task. Start with `## Quick start`, then `### Prerequisites`,
+   `### Run` and `### Verify`. List data paths, model access and device counts.
+   Under Run, use a fenced `bash` block with a literal
+   `bash examples/.../run_*.sh` command from the repository root. The checker
+   uses `bash -n`; it does not execute the example. Name a metric or output
+   a successful run produces.
+2. Add `## Recipe support matrix` with columns **Platform**, **Training engine**,
+   **Trainer**, **Tuning**, **Devices**, **Status**, **Entry point**. A multi-task
+   page may prepend **Task**. Use CUDA, ROCm, Ascend NPU, Cambricon MLU or Intel
+   XPU for the platform; FSDP, FSDP2, VeOmni, Megatron or RL Kernel for the
+   training engine. Link the quick-start launcher here. Multiple rows can
+   share one script when they document platform-specific overrides.
+3. Add `## Feature support matrix` with columns **Feature**, **Scope**,
+   **Status**, **Evidence or limitation**. Use the shared spellings LoRA weight
+   sync, CPU offload, Sequence parallelism, Tensor parallelism and Timestep
+   staging when applicable. Model-specific features are welcome.
+4. The nearest README owns each `run_*.sh`. List training scripts in the
+   recipe matrix and non-training scripts under `## Benchmarks and tools`.
+   Link scripts using `https://github.com/verl-project/verl-omni/blob/main/examples/...`
+   so links work from both the source page and the documentation site.
+
+Use the [shared statuses](../examples/overview.md#reading-an-example) in
+both tables. Link **Verified** to an HTTPS hardware result identifying the
+revision, device count, command and outcome. Explain **Unsupported** or link
+the restriction. Reviewers still need to check that the evidence matches the
+configuration, especially after a launcher changes.
 
 ## Baseline & Testing Scope
 

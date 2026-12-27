@@ -32,6 +32,7 @@ from typing import NamedTuple
 from check_ast_rules import CORE_DIRECTORIES, SHARED_PIPELINE_MODULES, WORKER_FILES, _static_exports
 from check_ast_rules import findings as python_findings
 from check_comments import findings as comment_findings
+from check_example_matrices import findings as matrix_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
 from check_example_recipes import findings as example_findings
 from check_module_globals import NON_CALLER_PREFIXES, git_grep_paths
@@ -386,6 +387,39 @@ def _example_variant_findings(snapshot: str, root: str | None = None) -> Iterato
                     "instead of duplicating it.",
                 ),
             )
+
+
+def _example_matrix_findings(
+    ancestor: str, head: str, paths: list[str], root: str | None
+) -> Iterator[tuple[str, Finding]]:
+    changed = {path for path in paths if path.startswith("examples/") and path.endswith((".sh", "/README.md"))}
+    if not changed:
+        return
+    before = _ls_tree_blobs(ancestor, "examples/", root=root)
+    after = _ls_tree_blobs(head, "examples/", root=root)
+    pages = {path for path in before | after if path.endswith("/README.md")}
+    scripts = {path for path in after if path.endswith(".sh")}
+    removed = {path for path in changed - after if path.endswith(".sh")}
+    for page in sorted(pages):
+        directory = page.removesuffix("README.md")
+        affected = any(path.startswith(directory) for path in changed)
+        if not affected and not removed:
+            continue
+        source = _git("show", f"{head}:{page}", root=root).decode(errors="replace") if page in after else ""
+        if not affected and not any(path in source for path in removed):
+            continue
+        migrated = "## Recipe support matrix" in source or "## Feature support matrix" in source
+        if not migrated and page in before:
+            old = _git("show", f"{ancestor}:{page}", root=root)
+            if b"## Recipe support matrix" not in old and b"## Feature support matrix" not in old:
+                continue
+        launchers = {p for p in scripts if p.startswith(directory) and PurePosixPath(p).match("run_*.sh")}
+        if not launchers and (page not in after or page not in before and not migrated):
+            continue
+        children = {p.removesuffix("README.md") for p in pages & after if p != page and p.startswith(directory)}
+        owned = {path for path in launchers if not any(path.startswith(child) for child in children)}
+        for line, message in matrix_findings(source, scripts, owned):
+            yield page, Finding(line, "EX010", message)
 
 
 def _dead_function_kind(node: ast.stmt, exported: set[str] | None) -> str | None:
@@ -870,7 +904,9 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
         for diagnostic in _pipeline_findings(head, root=root):
             if diagnostic not in legacy_pipelines:
                 yield diagnostic
+    paths = _changed_paths(ancestor, head, root=root)
     if _tree_object_id(ancestor, "examples", root=root) != _tree_object_id(head, "examples", root=root):
+        yield from _example_matrix_findings(ancestor, head, paths, root)
         changed_head_paths = {path for _previous, path in changed}
         rename_map = {path: previous for previous, path in changed if previous and previous != path}
         legacy_variant_paths = {path for path, _base_path, _finding in _example_variant_findings(ancestor, root=root)}
@@ -891,7 +927,6 @@ def _new_findings(ancestor: str, head: str, root: str | None = None) -> Iterator
         root=root,
     ):
         yield path, Finding(lineno, code, message)
-    paths = _changed_paths(ancestor, head, root=root)
     exempt = is_exempt_pr(ancestor, head, root=root)
     yield from _pr_shape_findings(ancestor, head, exempt, root=root)
     if exempt:

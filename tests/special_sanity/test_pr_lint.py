@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 from check_ast_rules import findings as ast_findings
 from check_comments import findings as comment_findings
+from check_example_matrices import findings as matrix_findings
 from check_example_recipes import ACCEL_VARIANT_SCRIPT, delegates_to_base_script
 from check_example_recipes import findings as example_findings
 from check_module_globals import _active_snapshot_candidates
@@ -615,6 +616,32 @@ def test_live_repo_baseline_respects_precision_bounds() -> None:
     assert doc_cm005 <= 13
 
 
+_DEMO_PAGE = "examples/demo/README.md"
+_DEMO_SCRIPT = "examples/demo/run_train.sh"
+_DEMO_LAUNCHER = b'#!/usr/bin/env bash\nset -euo pipefail\nexec python train.py "$@"\n'
+_DEMO_README = """# Demo
+
+## Quick start
+### Prerequisites
+Prepare the prompts.
+### Run
+```bash
+bash examples/demo/run_train.sh
+```
+### Verify
+Check the loss.
+
+## Recipe support matrix
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | --- | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [run]({url}) |
+
+## Feature support matrix
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Custom scorer | Demo | Available | Set the scorer path. |
+""".format(url="https://github.com/verl-project/verl-omni/blob/main/examples/demo/run_train.sh").encode()
+
 RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
     "VO001": (CORE_PATH, ADAPTER_IMPORT.encode(), CORE_PATH, SHARED_IMPORT.encode()),
     "VO002": (
@@ -814,6 +841,7 @@ RULE_MATRIX: dict[str, tuple[str, bytes, str, bytes]] = {
         "examples/demo/run_train.sh",
         b'#!/usr/bin/env bash\nset -euo pipefail\npython train.py "$@"\n',
     ),
+    "EX010": (_DEMO_PAGE, b"# Incomplete\n", _DEMO_PAGE, _DEMO_README),
     "EX009": (
         "examples/demo/run_train_npu.sh",
         b"#!/usr/bin/env bash\nset -euo pipefail\n"
@@ -981,6 +1009,14 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
         good_run = _run_checker(tmp_path, base, head)
         assert good_run.returncode == 0, good_run.stdout + good_run.stderr
         return
+    if code == "EX010":
+        base, bad = _scope_pr(tmp_path, {_DEMO_SCRIPT: _DEMO_LAUNCHER}, {bad_path: bad_bytes})
+        result = _run_checker(tmp_path, base, bad)
+        assert result.returncode == 1 and code in result.stdout
+        (tmp_path / good_path).write_bytes(good_bytes)
+        fixed = _run_checker(tmp_path, base, _commit(tmp_path))
+        assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+        return
     if code == "EX009":
         _git(tmp_path, "init", "-q")
         base_file = tmp_path / good_path
@@ -1018,6 +1054,69 @@ def test_every_declared_rule_code_triggers_and_clears_on_minimal_fix(tmp_path: P
 
     assert code in collect(bad_path, bad_bytes)
     assert code not in collect(good_path, good_bytes)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "issue"),
+    [
+        (b"### Verify", b"```text\n### Verify\n```", "sections in order"),
+        (b"Training engine", b"Backend", "columns"),
+        (b"| CUDA |", b"| GPU |", "platform"),
+        (b"| FSDP |", b"| vLLM |", "training engine"),
+        (b"Custom scorer", b"cpu-offload", "shared feature"),
+        (b"Available", b"Supported", "status"),
+        (b"Available", b"Verified", "hardware run"),
+        (b"Available", b"Unsupported", "restriction"),
+        (b"bash examples", b"if true; then bash examples", "command"),
+        (b"bash examples", b"# bash examples", "Run a launcher"),
+        (b"bash examples", b"echo bash examples", "Run a launcher"),
+        (b"[run](https://", b"[run](./", "Link the entry point"),
+        (b"run_train.sh)", b"run_old.sh)", "Missing launcher"),
+        (b"bash examples/demo/run_train.sh", b"bash examples/demo/run_other.sh", "Quick start launcher"),
+    ],
+)
+def test_example_matrix_diagnostics(before: bytes, after: bytes, issue: str) -> None:
+    source = _DEMO_README.replace(before, after).decode()
+    errors = list(matrix_findings(source, {_DEMO_SCRIPT}, {_DEMO_SCRIPT}))
+    assert any(line > 0 and issue in message for line, message in errors), errors
+
+
+def test_example_matrix_checks_launcher_only_changes_and_ignored_code(tmp_path: Path) -> None:
+    tool = "examples/demo/run_benchmark.sh"
+    row = next(line for line in _DEMO_README.splitlines() if line.startswith(b"| CUDA |"))
+    page = _DEMO_README.replace(row, row + b"\n" + row.replace(b"CUDA", b"ROCm"))
+    page = page.replace(b"bash examples", b"touch should-not-run\nbash examples")
+    page = page.replace(b"Available", b"[Verified](https://example.org/results)")
+    page += b"\n## Benchmarks and tools\n"
+    page += b"[tool](https://github.com/verl-project/verl-omni/blob/main/examples/demo/run_benchmark.sh)\n"
+    base, head = _scope_pr(
+        tmp_path, {"example.txt": b"base"}, {_DEMO_PAGE: page, _DEMO_SCRIPT: _DEMO_LAUNCHER, tool: _DEMO_LAUNCHER}
+    )
+    result = _run_checker(tmp_path, base, head)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (tmp_path / "should-not-run").exists()
+    (tmp_path / _DEMO_SCRIPT).rename(tmp_path / "examples/demo/run_new.sh")
+    renamed = _run_checker(tmp_path, head, _commit(tmp_path))
+    assert renamed.returncode == 1
+    assert _reported_codes(renamed.stdout, "EX010") == {_DEMO_PAGE}
+    assert "run_train.sh" in renamed.stdout and "run_new.sh" in renamed.stdout
+
+
+def test_example_matrix_uses_nearest_page_and_rejects_removed_contract(tmp_path: Path) -> None:
+    child = "examples/demo/model"
+    base, head = _scope_pr(
+        tmp_path,
+        {_DEMO_PAGE: _DEMO_README, _DEMO_SCRIPT: _DEMO_LAUNCHER},
+        {
+            f"{child}/README.md": _DEMO_README.replace(b"examples/demo/", b"examples/demo/model/"),
+            f"{child}/run_train.sh": _DEMO_LAUNCHER,
+        },
+    )
+    result = _run_checker(tmp_path, base, head)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (tmp_path / _DEMO_PAGE).write_bytes(b"# Just a title\n")
+    removed = _run_checker(tmp_path, head, _commit(tmp_path))
+    assert _reported_codes(removed.stdout, "EX010") == {_DEMO_PAGE}
 
 
 def test_accelerator_variant_recipes_must_wrap_existing_gpu_base(tmp_path: Path) -> None:
