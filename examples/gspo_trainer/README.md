@@ -1,6 +1,6 @@
 # Qwen3-Omni Thinker GSPO Trainer
-Last updated: 12/18/2026
 
+Last updated: 12/27/2026
 
 This example shows how to post-train the **Qwen3-Omni-30B-A3B Thinker** with
 **GSPO** on multimodal reasoning tasks, using FSDP for the actor and `vllm-omni` as
@@ -9,25 +9,52 @@ the async rollout backend. Four input recipes are supported: **text → text**
 **text + image + audio → text** (`AVQA-R1-6K`), and
 **video frames + video audio + text → text** (`NExT-QA`).
 
-Both **GPU** and **NPU** training platforms are supported:
+For Megatron recipes, check the [model-specific dependency notes](../../docs/examples/qwen3_omni/gspo_trainer_qwen3_omni.md#environment-and-data) first. The public pins do not cover all experimental runs.
 
-- `examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh`
-  — **GPU**, **LoRA (r=32)** on a single node with **4 × H800 80GB**.
-- [`run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh)
-  — **GPU**, **LoRA (r=32) V1** for text + image + audio AVQA training.
-- [`run_qwen3_omni_thinker_gspo_avqa_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh)
-  — **NPU**, **full-parameter V1** for text + image + audio AVQA training.
-- [`run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh)
-  — **NPU**, **full-parameter V1** for video and soundtrack NExT-QA training.
+## Quick start
 
-For the base environment setup, see the [installation guide](../../docs/start/install.md).
+### Prerequisites
 
-For **Megatron full-parameter separate-async RL**, see the
-[AudioMCQ and image+audio AVQA recipes](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/README.md). The AudioMCQ
-recipe includes an offline toy-model smoke; the AVQA recipe adds a strict
-train/validation media split. Both are experimental and are not reproducible
-from the current public pins; the FSDP recipes above remain the supported
-default.
+Start with text-only GSM8K on four CUDA GPUs, without image or audio
+dependencies. [Install the omni and FA2 extras](#installation),
+[set MODEL_PATH](#prepare-the-model) and [prepare GSM8K](#training-with-gsm8k).
+The launcher expects `~/data/gsm8k/{train,test}.parquet`.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check the first Thinker update for a finite `actor/loss` and inspect
+`rollout_corr/log_ppl_diff`. Compare accuracy over multiple steps, not a
+single batch. For [AVQA](#training-with-avqa-r1-6k) on Ascend, prepare the
+image and audio files first; the NPU launcher does not consume GSM8K.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [MiniCPM-o AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_v1.sh) |
+| CUDA | FSDP2 | V1 separate async | LoRA | 2 + 2 | Available | [MiniCPM-o AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/minicpm/run_minicpmo_4_5_thinker_gspo_lora_avqa_separate_async_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [GSM8K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Separate rollout | MiniCPM-o | Available | The async launcher assigns two GPUs to the trainer and two to the standalone rollout pool. |
+| Multimodal input | Qwen3-Omni | Available | Use the [model matrix](../../docs/examples/qwen3_omni/gspo_trainer_qwen3_omni.md#recipe-support-matrix) for AVQA, NExT-QA and MMK12. |
 
 ## Installation
 
@@ -86,14 +113,11 @@ ls ~/data/gsm8k/   # train.parquet  test.parquet
 
 ### Run training
 
-Launch from the repository root — pick the flavor that matches your hardware:
+Launch the text-only recipe from the repository root:
 
 ```bash
 # GPU, LoRA (r=32), 4 × H800 — V1 trainer (recommended)
 bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh
-
-# NPU, AVQA, Atlas 800T A3 (16 × Ascend 910C 64GB) — V1 trainer
-bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh
 ```
 
 The V1 launchers use pure CLI overrides on `verl_omni.trainer.main_omni`

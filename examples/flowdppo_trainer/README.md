@@ -1,10 +1,52 @@
 # FlowDPPO Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example shows how to post-train `Qwen-Image` with Flow-DPPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
 Flow-DPPO reuses the FlowGRPO training stack, but replaces ratio clipping with a divergence-based mask over denoising transitions. For algorithm details, see [Algorithms - Flow-DPPO](../../docs/algo/flowdppo.md); for the shared Qwen-Image OCR setup, see [Examples - FlowGRPO Trainer](https://verl-omni.readthedocs.io/en/latest/examples/flowgrpo_trainer.html).
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs on one node. Follow the [Qwen-Image OCR setup](../../docs/examples/flowgrpo_trainer.md#installation)
+through model preparation. The launcher reads `train.parquet` and `test.parquet`
+from `$WORKSPACE/data/ocr/qwen_image` (`WORKSPACE` defaults to `$HOME`).
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that `actor/ratio_mean` is finite and inspect
+`actor/unmasked_fraction`. If no transitions survive the mask,
+check `kl_mask_threshold` before increasing the run length.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowdppo_trainer/qwen_image/run_qwen_image_ocr_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Transition masking | OCR | Available | Inspect the fraction of unmasked transitions before tuning the KL threshold. |
+| Group sampling | Qwen-Image | Available | See the [FlowGRPO comparison](#relationship-to-flowgrpo) for what changes in the actor update. |
 
 ## Installation
 

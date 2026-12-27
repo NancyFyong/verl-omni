@@ -1,6 +1,6 @@
 # Train Boogu-Image with DiffusionNFT
 
-Last updated: 10/15/2026
+Last updated: 12/27/2026
 
 RL post-training for [Boogu-Image-0.1-Base](https://huggingface.co/Boogu/Boogu-Image-0.1-Base)
 (text-to-image) with the DiffusionNFT trainer, using a `vllm-omni` rollout and
@@ -11,7 +11,57 @@ sibling of [`../qwen_image/run_qwen_image_ocr_lora.sh`](https://github.com/verl-
 and differs in the model path, the LoRA targets and FSDP layer prefixes, the guidance knob
 (`pipeline.guidance_scale` rather than Qwen's `true_cfg_scale`), rollout TP=1, and the dataset.
 
-## Prerequisites
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. [Install Boogu](#install-boogu) on the trainer workers,
+then [convert the OCR prompts](#data) under `$HOME/data/ocr`. The launcher
+expects `train.parquet` and `test.parquet` under `data/ocr/boogu_image`.
+Use the Base checkpoint for this text-to-image run, not Edit or Turbo.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+WORKSPACE="$HOME" \
+bash examples/diffusionnft_trainer/boogu_image/run_boogu_image_ocr_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for OCR scores and finite `actor/positive_loss` and `actor/negative_loss`.
+If the guided rollout fails before scoring, check that the parquet includes
+`negative_prompt`; an empty string is different from a missing column.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [Base OCR](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_ocr_lora.sh) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [Edit with PickScore](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_edit_lora.sh) |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [Pick-a-Pic preference](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Guided sampling | Base OCR | Available | Keep the negative prompt in the parquet, even when it is an empty string. |
+| Preference scoring | Pick-a-Pic | Available | Combine HPSv2.1, PickScore and CLIPScore on shared GPUs; see [placement options](#launch) before adding separate scorers. |
+
+## Benchmarks and tools
+
+- [Edit benchmark](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_edit_lora_benchmark.sh)
+- [OCR benchmark](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_ocr_lora_benchmark.sh)
+
+## Install Boogu
 
 On top of the [standard install](../../../docs/start/install.md):
 

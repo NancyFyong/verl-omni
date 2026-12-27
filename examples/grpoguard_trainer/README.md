@@ -1,10 +1,54 @@
 # GRPO-Guard Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example shows how to post-train `Qwen-Image` with GRPO-Guard on an OCR-style image generation task. GRPO-Guard extends Flow-GRPO with a reverse-SDE proposal-mean drift correction and per-step loss rescaling for improved training stability.
 
 For algorithm details, see [Algorithms - GRPO-Guard](../../docs/algo/grpo_guard.md). For the base Flow-GRPO setup this example builds on, see [Examples - FlowGRPO Trainer](https://verl-omni.readthedocs.io/en/latest/examples/flowgrpo_trainer.html).
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs on one node. Follow the [Qwen-Image OCR setup](../../docs/examples/flowgrpo_trainer.md#installation)
+through model preparation. The launcher reads `train.parquet` and `test.parquet`
+from `$WORKSPACE/data/ocr/qwen_image` (`WORKSPACE` defaults to `$HOME`).
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that the actor uses `loss_mode=grpo_guard` and logs a finite
+`actor/ratio_mean` along with `actor/pg_clipfrac`. The FSDP2 candidate
+and Ascend launcher below use different resource layouts.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 2 + 1 | Not verified | [CPU offload candidate](https://github.com/verl-project/verl-omni/blob/main/examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_v1_fsdp2.sh) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 8 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/grpoguard_trainer/qwen_image/run_qwen_image_ocr_lora_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Guarded update | OCR | Available | Inspect the clipping fraction along with the policy ratio. A successful rollout alone does not exercise the guard. |
+| CPU offload | FSDP2 candidate | Not verified | Check the named OCR pool before use: the wrapper requests one dedicated reward GPU while the base sets two for the named scorer. |
 
 ## Installation
 

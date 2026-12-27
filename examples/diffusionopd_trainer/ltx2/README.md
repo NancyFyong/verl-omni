@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video on-policy distillation
 
-Last updated: 10/15/2026
+Last updated: 12/27/2026
 
 This recipe distills a frozen `dg845/LTX-2.3-Diffusers` teacher into an LTX-2.3
 LoRA student on the text-to-audio-video (T2AV) task. The student generates joint
@@ -15,6 +15,50 @@ auto-detects Ascend NPU or GPU. See the [algorithm doc](../../../docs/algo/diffu
 for the loss and every config knob, and the
 [LTX-2.3 Flow-GRPO example](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/README.md) for the
 rollout and reward setup this recipe inherits.
+
+## Quick start
+
+### Prerequisites
+
+Use eight CUDA GPUs with a [merged LTX-2.3 teacher](#prepare-the-teacher).
+[Install the reward dependencies](#installation) and [convert the T2AV prompts](#prepare-the-dataset).
+Point `IMAGEBIND_MODEL_PATH` at `imagebind_huge.pth` and replace the
+teacher path below.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+TEACHER_PATH=/path/to/merged-teacher \
+NUM_GPUS=8 bash examples/diffusionopd_trainer/ltx2/run_ltx2_3_t2av_opd_npu.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check `timing_s/teacher` and `actor/distill_kl_loss` after the update.
+CLAP and ImageBind monitor the student; reward scores alone do not
+confirm that teacher scoring ran.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 8 | Available | [T2AV auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionopd_trainer/ltx2/run_ltx2_3_t2av_opd_npu.sh) |
+| Ascend NPU | FSDP | V1 sync | LoRA | 16 | Available | [T2AV auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionopd_trainer/ltx2/run_ltx2_3_t2av_opd_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Teacher replay | T2AV | Available | The teacher scores the student's stored transitions. CLAP and ImageBind are monitoring signals, not the distillation loss. |
+| Tensor parallelism | Rollout | Available | The same launcher selects TP2 on CUDA and TP4 on Ascend. Check the detected device count before increasing TP. |
 
 ## Installation
 
@@ -50,15 +94,16 @@ train the LoRA, merge it into the base transformer (`peft` `merge_and_unload`), 
 save the merged pipeline. LoRA adapters must be merged before use; the teacher never
 loads them.
 
-## Run
+## T2AV training
 
 ```bash
 TEACHER_PATH=/path/to/merged-teacher \
   bash examples/diffusionopd_trainer/ltx2/run_ltx2_3_t2av_opd_npu.sh
 ```
 
-The defaults use a single node of 16 NPUs for actor, rollout and the colocated
-teacher, with rollout TP 4 and the two reward functions on `npu:0` and `npu:1`.
+Despite its `_npu.sh` suffix, this script detects the platform. On Ascend it
+uses 16 NPUs with TP4 and runs both reward functions on `npu:0` and `npu:1`.
+On CUDA it uses the detected GPU count and TP2. The teacher is colocated by default.
 `NUM_GPUS`, `ROLLOUT_TP`, `MODEL_PATH`, `DATA_DIR`, `CLAP_MODEL_PATH`,
 `IMAGEBIND_MODEL_PATH` and `TOTAL_TRAINING_STEPS` are all overridable, and any
 trailing arguments are forwarded to Hydra.

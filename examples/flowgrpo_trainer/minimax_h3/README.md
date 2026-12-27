@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA FlowGRPO
 
-Last updated: 12/21/2026
+Last updated: 12/27/2026
 
 These recipes train `MiniMaxAI/MiniMax-H3` LoRA adapters with FlowGRPO for
 text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -9,11 +9,64 @@ Diffusers H3 Actor and vLLM-Omni rollout for joint video and audio generation,
 with CLAP and ImageBind as the default rewards. The synchronous Ascend T2VA V1
 launcher also supports a native VeOmni actor.
 
-| Platform | T2VA | FL2VA | Ref2VA |
+## Quick start
+
+### Prerequisites
+
+Start with prompt-only T2VA on eight CUDA GPUs. Follow the
+[checkpoint instructions](#prepare-the-checkpoint), [convert the prompts](#prepare-the-data)
+and [install the reward dependencies](#install-reward-dependencies).
+For this FlowGRPO launcher, point `MODEL_PATH` at `FL2VA/` and
+`ACTOR_CONFIG_PATH` at its sibling `transformer/`.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+MODEL_PATH="$HOME/models/MiniMax-H3/FL2VA" \
+ACTOR_CONFIG_PATH="$HOME/models/MiniMax-H3/transformer" \
+DATA_DIR="$HOME/data/vid_prompt/verl_omni" \
+bash examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that CLAP and ImageBind both return scores and the actor completes
+its first update. A missing audio track prevents joint scoring even when
+the video frames look correct.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 8 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh) |
+| Ascend NPU | VeOmni | V1 sync | LoRA | 16 | Available | [T2VA with TRAIN_ENGINE=veomni](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_npu.sh) |
+| Cambricon MLU | FSDP2 | V1 sync | LoRA | 8 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_mlu.sh) |
+| CUDA | RL Kernel | V1 sync | LoRA | 8 | Available | [T2VA with RL Kernel](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_v1_rlkernel.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 8 | Available | [FL2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 | Available | [FL2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora_v1_npu.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 8 | Available | [Ref2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 | Available | [Ref2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora_v1_npu.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh) |
+| Ascend NPU | FSDP2 | V0 | LoRA | 16 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh) |
+| Cambricon MLU | FSDP2 | V0 | LoRA | 8 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_t2va_lora_mlu.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [FL2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_fl2va_lora.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [Ref2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3/run_minimax_h3_ref2va_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
 | --- | --- | --- | --- |
-| NVIDIA GPU | ✅ | ✅ | ✅ |
-| Ascend NPU | ✅ | ✅ (V1 sync) | ✅ (V1 sync) |
-| Cambricon MLU | ✅ | — | — |
+| Alternate training engine | Ascend T2VA V1 | Available | Set `TRAIN_ENGINE=veomni` on the NPU launcher. The default actor uses FSDP2. |
+| Image conditioning | MLU | Not verified | The MLU launchers cover text prompts. Neither FL2VA nor Ref2VA is listed for that platform. |
 
 ## Install
 

@@ -1,6 +1,6 @@
 # MiniMax H3 T2VA, FL2VA, and Ref2VA DiffusionNFT
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 These recipes train rank-64 MiniMax H3 LoRA adapters with online DiffusionNFT
 for text-to-audio-video (T2VA), first-frame image-to-audio-video (FL2VA), and
@@ -10,6 +10,54 @@ CLAP and ImageBind provide the default multi-reward (audio-video alignment).
 
 A ready-made FL2VA first-frame dataset built with the data pipeline below is
 published at https://huggingface.co/datasets/zyfenghit/dancegrpo-t2av
+
+## Quick start
+
+### Prerequisites
+
+Use eight CUDA GPUs. [Stage the H3 checkpoint](#checkpoint) and
+[convert prompt-only T2VA data](#t2va-prompt-only) before trying image
+conditioning. Install the [CLAP and ImageBind dependencies](../../../docs/examples/minimax_h3/flowgrpo_trainer_minimax_h3.md#install-reward-dependencies)
+and put `imagebind_huge.pth` in `.checkpoints/`. For this launcher
+`MODEL_PATH` is the parent of both `FL2VA/` and `transformer/`.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+MODEL_PATH=/path/to/MiniMax-H3 \
+DATA_DIR=/path/to/h3_t2va_data \
+bash examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that both CLAP and ImageBind score the generated clips and that
+`actor/total_loss` is finite. If the launcher rejects the model path,
+check that you passed the repository root, not its `FL2VA/` subdirectory.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh) |
+| Ascend NPU | FSDP2 | V0 | LoRA | 16 | Available | [T2VA](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora_npu.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [FL2VA](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_fl2va_lora.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [Ref2VA](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_ref2va_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Image conditioning | FL2VA | Available | Use the first frame rather than the prompt-only T2VA parquet. |
+| Reference conditioning | Ref2VA | Available | Stage the reference transformer and use the multi-reference data conversion. |
 
 ## Video Examples
 
@@ -357,7 +405,7 @@ official `MiniMaxAI/MiniMax-H3` repo provides both, so no manual conversion is
 needed. Do not overwrite `FL2VA/transformer/` with the diffusers `transformer/`:
 that silently breaks the rollout weight loader.
 
-### Run
+### FL2VA training
 
 ```bash
 MODEL_PATH=/path/to/MiniMax-H3 \

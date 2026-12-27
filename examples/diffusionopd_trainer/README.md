@@ -1,10 +1,64 @@
 # Diffusion On-Policy Distillation Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example distills an OCR-tuned `SD3.5-Medium` teacher into a fresh `SD3.5-Medium` student. The student generates images with its own policy, a frozen teacher scores every denoising step of those trajectories, and the student minimizes the KL between its transition and the teacher's (`distill_kl`). The OCR reward is only monitored, never optimized — the reward curve shows the student reaching the teacher's reward level through distillation alone.
 
 Compared with running FlowGRPO again, distillation needs no reward in the loss and converges in far fewer steps. See the [algorithm doc](../../docs/algo/diffusion_opd.md) for the loss and all config knobs.
+
+## Quick start
+
+### Prerequisites
+
+Use three CUDA GPUs (two for the actor and rollout, one for OCR scoring).
+Follow the [SD3.5 setup](../../docs/start/flowgrpo_quickstart.md) through
+model access and data preparation. The launcher reads `train.parquet` and
+`test.parquet` from `$OCR_WORKSPACE/data/ocr/sd3`. Set the root to the
+workspace used for conversion:
+
+```bash
+export OCR_WORKSPACE="${OCR_WORKSPACE:-${WORKSPACE:-$HOME}}"
+```
+
+Use a [merged teacher](#prepare-the-teacher) with the student's scheduler.
+Replace the checkpoint path below.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+TEACHER_PATH=/path/to/merged-teacher \
+bash examples/diffusionopd_trainer/sd35/run_sd35_medium_ocr_distill.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for `timing_s/teacher` and a finite `actor/distill_kl_loss` after
+the update. If the loss is zero from the start, check that the teacher
+contains the merged OCR weights rather than the unmodified student.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 2 + 1 | Available | [One teacher](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionopd_trainer/sd35/run_sd35_medium_ocr_distill.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 2 + 1 | Available | [Teacher mixture](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionopd_trainer/sd35/run_sd35_medium_mopd_distill.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Single teacher | SD3.5 | Available | Supply the merged model rather than a directory containing only a LoRA adapter. |
+| Multiple teachers | SD3.5 | Available | Provide [OCR, aesthetics and GenEval teachers](#multi-teacher-mixture) and the corresponding mixed prompts. |
+
+## Distillation setup
 
 Both recipes sample deterministically (`noise_level=0`, 10 steps, CFG 4.5, 512px) with no SDE window, so every step but the last is distilled; the student also trains with CFG 4.5.
 
@@ -45,7 +99,7 @@ ocr_test_path=$WORKSPACE/data/ocr/sd3/test.parquet
 
 The teacher is a full diffusers checkpoint from the same pipeline family as the student, with the same scheduler. The natural way to get one is the [SD3.5 FlowGRPO OCR example](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora.sh): train the LoRA, merge it into the base transformer (`peft` `merge_and_unload`), and save the merged pipeline. Any stronger same-family checkpoint works the same way.
 
-## Run
+## Single-teacher training
 
 ```bash
 TEACHER_PATH=/path/to/merged-teacher \

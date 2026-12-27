@@ -1,8 +1,51 @@
 # MiniMax H3 image: DiffusionNFT OCR LoRA
 
-Last updated: 11/19/2026
+Last updated: 12/27/2026
 
 DiffusionNFT LoRA training for the MiniMax H3 image model (6-step PDD sampler) on a dense-text rendering task.
+
+## Quick start
+
+### Prerequisites
+
+Reserve three CUDA GPUs for training and one for the preference scorer.
+[Convert the native checkpoint and prepare dense-text data](#setup). Export
+`MODEL_PATH`, `ACTOR_PATH`, `DATA_DIR`, `PPOCR_MODEL_DIR`, `PICKSCORE_PATH`,
+`CLIP_H14_PATH` and `CUSTOM_REWARD_MODEL_PATH` on the launch host.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for PickScore, guarded OCR and HPSv2.1 contributions on the first update.
+Check `reward/ocr/errors` before interpreting a zero OCR score.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V0 | LoRA | 3 + 1 | Available | [Dense text](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh) |
+| ROCm | FSDP2 | V0 | LoRA | 3 + 1 | Available | [Dense text](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh) + [setup](#rocm) |
+| Ascend NPU | FSDP2 | V0 | LoRA | 4 + 3 + 1 | Available | [Dense text](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Layout guard | OCR | Available | PP-OCR downweights oversized text. Check the detector and recognizer files if the [OCR error counter](#reward) rises. |
+| Scorer isolation | CUDA | Available | Keep the fourth GPU outside the trainer for PickScore and HPSv2.1. |
 
 ## Reward
 
@@ -58,7 +101,7 @@ rather than overriding `ray_kwargs.ray_init` or `trainer.n_gpus_per_node`, and l
 The data rows carry the target text in `reward_model.ground_truth`. The reward looks the full prompt up in
 `TRAIN_FILES` / `VAL_FILES` by `(extra_info.tier, extra_info.split, extra_info.index)`.
 
-## Run
+## CUDA training
 
 ```bash
 export MODEL_PATH ACTOR_PATH DATA_DIR PPOCR_MODEL_DIR PICKSCORE_PATH CLIP_H14_PATH CUSTOM_REWARD_MODEL_PATH

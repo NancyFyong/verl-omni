@@ -1,6 +1,6 @@
 # Per-Stage Skip: Cache and Replay RL Pipeline Stages
 
-Last updated: 12/25/2026
+Last updated: 12/27/2026
 
 Stage skip replays the output of one RL pipeline stage for configured global
 steps instead of running it: reward scoring, old log-probs, reference outputs,
@@ -9,6 +9,52 @@ skip, which replays generations, to the stages computed after them. The local
 `verl_omni.utils.skip.annotate_stage` decorator wraps each stage. It uses
 verl's `SkipManager` to look up the `BaseSkip` implementation registered
 for that role in `SKIP_REGISTRY`. All roles start disabled.
+
+## Quick start
+
+### Prerequisites
+
+Use three CUDA GPUs (two for actor and rollout, one for OCR scoring).
+Follow the [SD3.5 quickstart](../../docs/start/flowgrpo_quickstart.md)
+through model access and data conversion. Keep `WORKSPACE` set to the
+same root. Use a new `STAGE_SKIP_RUN_DIR` with enough space for trajectory
+latents; the launcher refuses to overwrite a non-empty dump directory.
+
+### Run
+
+From the repository root, record step 1 and replay it on steps 2 and 3:
+
+```bash
+export STAGE_SKIP_RUN_DIR="$(mktemp -d)"
+bash examples/stage_skip/run_sd35_medium_ocr_replay.sh
+```
+
+### Verify
+
+The run writes `metrics/repeat.jsonl` under `STAGE_SKIP_RUN_DIR`. With the default
+three steps, each selected stage reports `skip/<role>/steps = 2`: step 1 was
+computed and steps 2 and 3 were skipped. Look for `Dumped ...` on step 1 and
+`Replaying ...` on later steps, plus rollout's `Injected ...` messages. Compare
+`timing_s/gen`, `timing_s/reward` and `timing_s/old_log_prob` within that log to
+inspect the repeated stages' costs.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 2 + 1 | Available | [Record and repeat](https://github.com/verl-project/verl-omni/blob/main/examples/stage_skip/run_sd35_medium_ocr_replay.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Cached rollout | Repeat | Available | Step 1 records the trajectory. The following steps reuse it within the same run. |
+| Stage selection | Debugging | Available | Use `STAGES` to choose which downstream results to repeat. See [guardrails](#guardrails) before changing the default roles. |
+
+## When to use replay
 
 Use it to:
 
@@ -25,49 +71,7 @@ Use it to:
 Skipped runs are debugging tools. Do not use their metrics for convergence
 claims or release numbers.
 
-## Quick start: SD3.5-Medium on CUDA
-
-[`run_sd35_medium_ocr_replay.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/stage_skip/run_sd35_medium_ocr_replay.sh)
-wraps the
-[V1 OCR recipe](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh)
-and launches training once. Step 1 computes and caches rollout plus the selected
-stages. Later steps use `action=repeat` to reuse those outputs while the
-remaining stages continue running.
-
-### Prerequisites
-
-1. Follow the [installation guide](https://github.com/verl-project/verl-omni/blob/main/docs/start/install.md),
-   then install the OCR reward dependency:
-
-   ```bash
-   uv pip install -e ".[ocr]"
-   ```
-
-2. Accept the licence of the gated `stabilityai/stable-diffusion-3.5-medium`
-   model on Hugging Face and log in with `huggingface-cli login`.
-
-3. Get the raw OCR prompts from the
-   [Flow-GRPO repository](https://github.com/yifan123/flow_grpo/tree/main/dataset/ocr),
-   place them under `$WORKSPACE/data/ocr` (`WORKSPACE` defaults to `$HOME`), and
-   convert them:
-
-   ```bash
-   python3 examples/flowgrpo_trainer/data_process/sd3_ocr.py \
-     --input_dir $WORKSPACE/data/ocr \
-     --output_dir $WORKSPACE/data/ocr/sd3
-   ```
-
-4. Have three visible GPUs: the base recipe uses 2 for actor and rollout and 1
-   for the reward model. Rollout dumps hold every trajectory's latents, so keep
-   disk space free under `STAGE_SKIP_RUN_DIR`.
-
-### Run once with stage skipping
-
-From the repository root:
-
-```bash
-bash examples/stage_skip/run_sd35_medium_ocr_replay.sh
-```
+## Replay settings
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -99,14 +103,7 @@ dump directory so step 1 records fresh outputs. Set `STAGE_SKIP_RUN_DIR` to a
 fresh directory for another run. Validation, checkpoint resume and checkpoint
 saving are off by default.
 
-### What a correct run shows
-
-The run writes `metrics/repeat.jsonl` under `STAGE_SKIP_RUN_DIR`. With the default
-three steps, each selected stage reports `skip/<role>/steps = 2`: step 1 was
-computed and steps 2 and 3 were skipped. Look for `Dumped ...` on step 1 and
-`Replaying ...` on later steps, plus rollout's `Injected ...` messages. Compare
-`timing_s/gen`, `timing_s/reward` and `timing_s/old_log_prob` within that log to
-inspect the repeated stages' costs.
+### Interpreting replay results
 
 This workflow reuses the first step's trajectories and stage outputs as the
 actor changes. It is for debugging and profiling, and does not check that a

@@ -1,7 +1,7 @@
 (examples_overview)=
 # Which example should I run?
 
-Last updated: 12/26/2026
+Last updated: 12/27/2026
 
 {doc}`../start/models` is the full catalogue: every supported model with its
 architecture, trainers, example scripts, and hardware requirements. This page
@@ -9,6 +9,28 @@ is the task-oriented shortcut — start from what you want to do and follow the
 first link that matches. Example pages linked as `examples/**` point into the
 repository's `examples/` directory; the tables in {doc}`../start/models` are
 kept up to date with every recipe.
+
+## Reading an example
+
+Start with **Quick start**. Check the data paths and devices, run the short
+command from the repository root, then look for the signal in **Verify**.
+Reducing the number of updates does not reduce peak memory per update.
+
+The **recipe support matrix** links each launcher to its platform, training
+engine, trainer mode and default device count. The **feature support matrix**
+describes narrower constraints such as adapter sync or teacher scoring.
+These statuses describe only the combination named in the row:
+
+- **Available**: an implementation or command exists. This is not a hardware result.
+- **Verified**: the linked run records what passed on the specified hardware.
+- **Experimental**: read the limitations before trying the recipe.
+- **Unsupported**: a documented restriction or configuration check rules it out.
+- **Not verified**: compatibility is unknown, not necessarily broken.
+- **N/A**: the feature does not apply. A missing row makes no support claim.
+
+For example, [Qwen-Image](qwen_image/flowgrpo_trainer_qwen_image.md#recipe-support-matrix)
+uses one script for CUDA and ROCm, but the ROCm row links to different attention
+settings. Use the row for your platform before changing the batch size or engine.
 
 ## Text-to-image RL
 

@@ -1,6 +1,6 @@
 # OmniNFT Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example post-trains audio-video generation models with OmniNFT. Independent
 reward components are routed to the video and audio branches for direct-preference
@@ -9,6 +9,47 @@ actor, vLLM-Omni rollout, and five native reward models on Ascend NPUs.
 
 For the shared NFT training flow, see
 [Algorithms - DiffusionNFT](../../docs/algo/diffusionnft.md).
+
+## Quick start
+
+### Prerequisites
+
+Use 16 Ascend NPUs. Follow the [NPU installation guide](../../docs/start/install_npu.md),
+then [convert VGGSound and download the LTX-2.3 and reward checkpoints](../../docs/examples/ltx2/omninft_trainer_ltx2.md#prepare-data).
+Keep `DATA_DIR`, `MODEL_PATH` and `REWARD_ROOT` set if you changed the defaults.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/omninft_trainer/ltx2/run_ltx2_3_omninft_lora_npu.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for both `actor/video/policy_loss` and `actor/audio/policy_loss`.
+If a required score is missing, check the five [reward components](../../docs/examples/ltx2/omninft_trainer_ltx2.md#reward-routing)
+before changing the loss weights.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| Ascend NPU | FSDP2 | V0 | LoRA | 16 | Available | [LTX-2.3 audio-video](https://github.com/verl-project/verl-omni/blob/main/examples/omninft_trainer/ltx2/run_ltx2_3_omninft_lora_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Modality rewards | LTX-2.3 | Available | See [reward routing](../../docs/examples/ltx2/omninft_trainer_ltx2.md#reward-routing) for the separate audio and video objectives. |
+| V1 training | Ascend | Not verified | The [published launcher](#run-training) uses V0; there is no V1 example for this workload. |
 
 ## Paper feature coverage
 

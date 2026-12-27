@@ -1,6 +1,6 @@
 # MiniMax H3 Image FlowGRPO
 
-Last updated: 12/18/2026.
+Last updated: 12/27/2026
 
 Text-to-image LoRA training using the released six-step PDD grid. The actor uses
 Diffusers' native `MiniMaxH3ImageTransformer2DModel`; rollout uses vLLM-Omni's
@@ -9,6 +9,50 @@ FlowGRPO scheduler, loss, and LoRA weight mapping. Actor sequence parallelism is
 
 Training samples two adjacent nonterminal transitions with CPS noise 0.8 and
 records both endpoints for replay. Validation keeps the release's Euler updates.
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. [Stage the native pipeline and Diffusers actor](#dependencies-and-weights).
+Supply two [prompt parquet files](#minimal-run); the SD3.5 OCR splits work
+for this check. Set the paths below to local copies.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+MODEL_PATH=/path/to/MiniMax-H3-Image \
+TRAIN_FILES=/path/to/train.parquet VAL_FILES=/path/to/test.parquet \
+OUTPUT_DIR=/path/to/flowgrpo-output \
+bash examples/flowgrpo_trainer/minimax_h3_image/run_minimax_h3_image_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that the CPU JPEG scorer returns rewards and the actor completes its
+first update. Compression scores are not an OCR accuracy measurement.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [Text to image](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3_image/run_minimax_h3_image_lora.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 4 | Not verified | [Text to image with DEVICE=npu](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/minimax_h3_image/run_minimax_h3_image_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Reward scoring | Text to image | Available | The [JPEG scorer](#minimal-run) runs on CPU. It checks the training path, not image quality. |
+| Sequence parallelism | Actor | Not verified | The supplied configuration uses SP = 1; larger degrees are outside the [validation scope](#validation-and-scope). |
 
 ## Dependencies and weights
 

@@ -1,12 +1,54 @@
 # MixGRPO Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example shows how to post-train `Qwen-Image` with MixGRPO on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
 MixGRPO extends FlowGRPO with a **Mixed ODE-SDE rollout** and a **sliding-window training schedule**. This greatly cuts the cost of online RL fine-tuning of flow-matching diffusion models by using deterministic ODE sampling outside a contiguous window of denoising steps and stochastic SDE sampling inside the window.
 
 For algorithm details, configuration reference, and tuning guides, see [Algorithms - Mix-GRPO](../../docs/algo/mixgrpo.md). For the full installation and base FlowGRPO quickstart guide, see [Quickstart: FlowGRPO training on OCR dataset](../../docs/start/flowgrpo_quickstart.md).
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs on one node. Follow the [Qwen-Image OCR setup](../../docs/examples/flowgrpo_trainer.md#installation)
+through model preparation. The launcher reads `train.parquet` and `test.parquet`
+from `$WORKSPACE/data/ocr/qwen_image` (`WORKSPACE` defaults to `$HOME`).
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that the rollout mixes ODE and SDE steps and the actor reports
+a finite `actor/ratio_mean`. Only the stochastic window contributes
+to the policy update; do not expect a log probability for every ODE step.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 8 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/mixgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_mixgrpo_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Mixed sampling | OCR | Available | The rollout combines ODE and SDE steps. Only the stochastic window contributes to the policy update. |
+| Tensor parallelism | Ascend | Available | The wrapper defaults to TP2. The device count must be divisible by both rollout and reward TP. |
 
 ## Installation
 

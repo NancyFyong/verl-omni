@@ -1,8 +1,55 @@
 # DanceGRPO Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example shows how to post-train `Wan2.2-TI2V-5B` with DanceGRPO on text-to-video generation tasks. DanceGRPO extends FlowGRPO with a score-based SDE step formulation for improved numerical stability during rollout sampling.
+
+## Quick start
+
+### Prerequisites
+
+Use eight CUDA GPUs for Wan2.2 V1 sync. After [installation](#installation),
+[convert the video prompts](#prepare-the-dataset) and [stage the HPSv3 weights](#prepare-the-models).
+Use the same `WORKSPACE` for preprocessing and training. The launcher reads
+`data/hpsv3/{train,test}.parquet` and `CKPT/HPSv3/HPSv3.safetensors` under that root.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that generated videos receive HPSv3 scores and the actor completes
+its first update. If scoring fails before the update, check
+`CUSTOM_REWARD_MODEL_PATH` on the reward worker.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | Full | 8 | Available | [Wan2.2 HPSv3](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_v1.sh) |
+| CUDA | FSDP | V1 sync | Full | 8 | Available | [Native HPSv3](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_native_v1.sh) |
+| CUDA | FSDP | V0 | Full | 8 | Available | [Legacy auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_auto.sh) |
+| Ascend NPU | FSDP | V0 | Full | 16 | Available | [Legacy auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/wan22/run_wan22_5b_t2v_hpsv3_auto.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Native scoring | Wan2.2 V1 | Available | The native variant registers HPSv3 as a named reward model. |
+| Full-parameter training | Wan2.2 | Available | The launchers inherit a zero LoRA rank. Budget for full updates, not adapter training. |
+
+## Choosing a launcher
 
 For the same algorithm on text-to-image, see the [FLUX.1-dev DanceGRPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/flux1/README.md) (full-parameter, NPU).
 

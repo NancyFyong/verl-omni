@@ -1,10 +1,57 @@
 # CRD Trainer
 
-Last updated: 10/25/2026.
+Last updated: 12/27/2026
 
 This example post-trains `stabilityai/stable-diffusion-3.5-medium` with
 [CRD](../../docs/algo/crd.md) on OCR, using LoRA, the V1 synchronous trainer,
 `vllm-omni` rollout and `Qwen/Qwen2.5-VL-3B-Instruct` as the reward model.
+
+## Quick start
+
+### Prerequisites
+
+Use two CUDA GPUs (one for the actor and rollout, one for OCR scoring).
+Follow the [SD3.5 setup](../../docs/start/flowgrpo_quickstart.md) through
+model access and data preparation. The launcher reads `train.parquet` and
+`test.parquet` from `$OCR_WORKSPACE/data/ocr/sd3`. Set the root to the
+workspace used for conversion:
+
+```bash
+export OCR_WORKSPACE="${OCR_WORKSPACE:-${WORKSPACE:-$HOME}}"
+```
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/crd_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for a finite `actor/crd_loss` at step 1. Restore validation and use
+the same held-out prompts for the DGPO comparison below.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 1 + 1 | Available | [CRD](https://github.com/verl-project/verl-omni/blob/main/examples/crd_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 1 + 1 | Available | [DGPO comparison](https://github.com/verl-project/verl-omni/blob/main/examples/crd_trainer/sd35/run_dgpo_comparison.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Policy adapters | CRD | Available | The old and reference adapters have independent decay schedules. |
+| Matched baseline | DGPO | Available | The comparison script keeps the experiment layout but changes the loss and sampling EMA. |
 
 ## Installation
 
@@ -31,7 +78,7 @@ python3 examples/flowgrpo_trainer/data_process/sd3_ocr.py \
   --output_dir "$OCR_WORKSPACE/data/ocr/sd3"
 ```
 
-## Run
+## CRD and DGPO training
 
 Run from the repository root:
 

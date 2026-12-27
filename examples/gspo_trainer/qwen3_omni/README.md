@@ -1,29 +1,77 @@
 # Qwen3-Omni Thinker GSPO recipes
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
-This directory contains both FSDP2 and Megatron recipes. For non-Megatron
+This directory contains FSDP2, VeOmni and Megatron recipes. For non-Megatron
 setup, data preparation and training instructions, see the
 [parent GSPO guide](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md). The launchers below contain each recipe's
 defaults and accept CLI overrides.
 
-| Recipe | Backend / platform | Launcher |
-| --- | --- | --- |
-| GSM8K LoRA | FSDP2 / GPU | [Thinker LoRA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh) |
-| GSM8K full-parameter, true on-policy log-probs | FSDP2 / GPU | [Thinker true on-policy](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_true_on_policy_v1.sh) |
-| MMK12 LoRA | FSDP2 / GPU | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1.sh) |
-| MMK12 LoRA, separate-async | FSDP2 / GPU | [MMK12 separate-async](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_separate_async_v1.sh) |
-| MMK12 LoRA, colocate-async | FSDP2 / GPU | [MMK12 colocate-async](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_colocate_async_v1.sh) |
-| MMK12 LoRA | FSDP2 / NPU | [MMK12 NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_npu.sh) |
-| MMK12 LoRA with on-policy distillation | FSDP2 / NPU | [MMK12 OPD](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_opd_npu.sh) |
-| AVQA LoRA | FSDP2 / GPU | [AVQA LoRA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh) |
-| AVQA full-parameter | FSDP2 / NPU | [AVQA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh) |
-| NExT-QA full-parameter | FSDP2 / NPU | [NExT-QA NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh) |
-| NExT-QA full-parameter | VeOmni / NPU | [NExT-QA VeOmni NPU](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh) |
-| AudioMCQ full-parameter, separate-async | Megatron / GPU | [AudioMCQ](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh) |
-| AVQA image+audio full-parameter, separate-async | Megatron / GPU | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh) |
-| Original AVQA video+audio full-parameter, separate-async | Megatron / GPU | [AVQA video](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh) |
-| Geo3K full-parameter, separate-async | Megatron / GPU | [Geo3K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh) |
+## Quick start
+
+### Prerequisites
+
+Use the FSDP2 LoRA launcher on four CUDA GPUs for image and audio
+question answering. Follow the [GSPO installation](../../../docs/examples/gspo_trainer.md#installation)
+and [AVQA instructions](../../../docs/examples/gspo_trainer.md#training-with-avqa-r1-6k).
+Set `MODEL_PATH` to Qwen3-Omni-30B-A3B-Instruct and mount the media
+at the same absolute paths on every worker.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that each prompt loads both an image and a WAV clip, the actor
+completes an update and the scorer can parse `<answer>…</answer>`.
+This FSDP2 run does not validate the experimental Megatron recipes below.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [GSM8K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | Full | 4 | Available | [GSM8K true on-policy](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_true_on_policy_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_avqa_v1.sh) |
+| CUDA | FSDP2 | V1 sync | Full | 8 | Available | [AVQA auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | Full | 16 | Available | [AVQA auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_avqa_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 | Available | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_npu.sh) |
+| CUDA | FSDP2 | V1 colocate async | LoRA | 4 | Available | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_colocate_async_v1.sh) |
+| CUDA | FSDP2 | V1 separate async | LoRA | 2 + 2 | Available | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_separate_async_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 + 16 | Available | [MMK12 with OPD](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_opd_npu.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 + 16 | Available | [MMK12 with NitroBrew OPD](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_mmk12_v1_nitrobrew_opd_npu.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [MMK12 with SDPO](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_sdpo_lora_mmk12_v1.sh) |
+| Ascend NPU | FSDP2 | V1 separate async | LoRA | 4 + 12 | Available | [Math DAPO](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_math_dapo_separate_async_npu_v1.sh) |
+| Ascend NPU | FSDP2 | V1 separate async | LoRA | 4 + 8 + 4 | Available | [Math DAPO with NitroBrew OPD](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_lora_math_dapo_nitrobrew_opd_separate_async_npu.sh) |
+| Ascend NPU | FSDP2 | V1 sync | Full | 16 | Available | [NExT-QA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_npu_nextqa_v1.sh) |
+| Ascend NPU | VeOmni | V1 sync | Full | 16 | Available | [NExT-QA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni_npu_nextqa_v1.sh) |
+| CUDA | VeOmni | V1 sync | Full | 2 × 8 | Available | [MMK12](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_thinker_gspo_veomni.sh) |
+| CUDA | Megatron | V1 separate async | Full | 16 + 16 | Experimental | [AudioMCQ](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_audiomcq_separate_async.sh) |
+| CUDA | Megatron | V1 separate async | Full | 4 + 4 | Experimental | [AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_separate_async.sh) |
+| CUDA | Megatron | V1 separate async | Full | 4 + 4 | Experimental | [Video AVQA](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_avqa_video_separate_async.sh) |
+| CUDA | Megatron | V1 separate async | Full | 4 + 4 | Experimental | [Geo3K](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/qwen3_omni/run_qwen3_omni_megatron_geo3k_separate_async.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Separate rollout | MMK12 | Available | Use two trainer and two standalone rollout GPUs. Colocated async instead shares four GPUs. |
+| Megatron training | AudioMCQ and AVQA | Experimental | Check the [dependency requirements](#environment-and-data) first. A toy-model smoke is not evidence of a full run with the public pins. |
+| Teacher scoring | MMK12 on Ascend | Available | Allocate a second 16-device pool for the teacher with either OPD launcher. |
+
+## Backend notes
 
 The following sections describe the **NExT-QA VeOmni NPU**, **Megatron AudioMCQ**, **AVQA**, and **Geo3K** recipes,
 their dependency prerequisites and validation limits. For model-adapter development, see the

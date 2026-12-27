@@ -1,12 +1,73 @@
 # FlowGRPO Trainer
 
-Last updated: 12/26/2026
+Last updated: 12/27/2026
 
 FlowGRPO uses rewards to train a diffusion model to follow prompts. This guide
 prepares the OCR data and models for Qwen-Image. For your first run, choose
 [Qwen-Image LoRA on four GPUs](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#quick-start)
 or the [three-GPU SD3.5 quickstart](../../docs/start/flowgrpo_quickstart.md).
 See [Flow-GRPO](../../docs/algo/flowgrpo.md) for the algorithm and rule-based rewards.
+
+## Quick start
+
+### Prerequisites
+
+Use four 80 GB CUDA GPUs on one node for Qwen-Image LoRA with V1 sync.
+For SD3.5 on three GPUs, use the [SD3.5 quickstart](../../docs/start/flowgrpo_quickstart.md) instead.
+
+1. Follow [Installation](#installation) and enable the OCR extra.
+2. [Convert the OCR prompts](#prepare-the-dataset) to `train.parquet` and
+   `test.parquet` under `$WORKSPACE/data/ocr/qwen_image`.
+3. Make sure workers can access [both checkpoints](#prepare-the-models):
+   Qwen-Image generates images and Qwen3-VL reads the rendered text.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for OCR scores and a finite `actor/ratio_mean` after the first
+update. If the rollout runs out of memory, first identify which worker
+failed using the [OOM guide](../../docs/start/flowgrpo_quickstart.md#faq-tuning-oom-related-parameters).
+
+To run the full recipe, remove the smoke-test overrides. See the
+[Qwen-Image script list](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#recipe-support-matrix)
+for NPU, VeOmni and multi-node variants. The table below also lists SD3.5 launchers.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [Qwen-Image OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 2 + 1 | Available | [SD3.5 OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 2 + 1 | Available | [SD3.5 OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora.sh) |
+| CUDA | FSDP2 | V1 colocate async | LoRA | 2 + 1 | Available | [SD3.5 OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1_colocate_async.sh) |
+| CUDA | FSDP2 | V1 separate async | LoRA | 2 + 2 + 1 | Available | [SD3.5 OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_lora_v1_separate_async.sh) |
+| CUDA | FSDP2 | V1 separate async | Full | 2 + 2 + 1 | Available | [SD3.5 with delta sync](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_ocr_v1_separate_async_delta.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 7 + 1 | Available | [SD3.5 latent DRM](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/run_sd35_medium_drm_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Separate rollout | SD3.5 V1 | Available | Reserve two actor, two standalone rollout and one OCR reward GPU for the default separate-async topology. |
+| Engine and device variants | Qwen-Image | Available | Use the [model matrix](../../docs/examples/qwen_image/flowgrpo_trainer_qwen_image.md#recipe-support-matrix) for ROCm, Ascend and VeOmni. |
+
+## Benchmarks and tools
+
+- [Reward override helper](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/reward_overrides.sh)
+- [SD3.5 profiler](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/sd35/profile_sd35_medium_ocr_lora_v1.sh)
 
 ## Installation
 

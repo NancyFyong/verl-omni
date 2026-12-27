@@ -1,6 +1,6 @@
 # DiffusionART Trainer
 
-Last updated: 12/17/2026
+Last updated: 12/27/2026
 
 This example post-trains `Qwen/Qwen-Image` with
 [DiffusionART](../../docs/algo/diffusionart.md) (aggregation-first reward
@@ -16,6 +16,46 @@ schedule and no KL term.
 
 > **Status:** CPU math tests + golden equivalence to the authors' code, and a GPU
 > smoke entry. See [Validation status](#validation-status).
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. Follow the [OCR installation](#installation) and
+[convert the prompts](#prepare-the-dataset) directly into `$WORKSPACE/data/ocr`.
+The workers need access to Qwen-Image and Qwen3-VL-8B-Instruct.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that OCR scores are returned and `training/global_step` reaches `1`.
+A deterministic rollout still needs an actor update; do not expect a PPO ratio.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [Qwen-Image OCR](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionart_trainer/qwen_image/run_qwen_image_ocr_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Online preference | OCR | Available | Deterministic ODE rollouts use the old adapter; only the default adapter receives gradients. |
+| Full-size convergence | Qwen-Image | Not verified | The [validation results](#validation-status) distinguish the tiny-model smoke from a full-size run. |
 
 ## Installation
 
