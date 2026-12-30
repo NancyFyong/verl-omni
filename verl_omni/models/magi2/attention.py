@@ -46,7 +46,7 @@ class _FlashWithSinks(torch.autograd.Function):
             softmax_scale=q.size(-1) ** -0.5,
             deterministic=True,
             fa_version=version,
-            num_splits=1 if version == 3 else 0,
+            num_splits=1 if version in (3, 4) else 0,
         )
         result = (out.float() * (lse.T - sinks).sigmoid().unsqueeze(-1)).to(q.dtype)
         # The zero-valued sink contributes to the softmax denominator and the
