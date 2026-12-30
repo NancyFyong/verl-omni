@@ -14,6 +14,7 @@
 
 """Apply modality-specific rows of a physical checkpoint matrix."""
 
+import os
 from typing import Any
 
 import torch
@@ -22,21 +23,90 @@ from torch import nn
 from torch.nn import functional as F
 
 
+def _rollout_tp_align() -> int:
+    return max(1, int(os.environ.get("MAGI2_ROLLOUT_TP_ALIGN", "1")))
+
+
+class _RowTPFP32Linear(torch.autograd.Function):
+    """Differentiable row-parallel FP32-accumulated linear matching vLLM-Omni TP reduction."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, tp: int) -> torch.Tensor:
+        xs = x.chunk(tp, dim=-1)
+        ws = weight.chunk(tp, dim=1)
+        acc = torch.mm(xs[0], ws[0].t(), out_dtype=torch.float32)
+        for r in range(1, tp):
+            acc = acc + torch.mm(xs[r], ws[r].t(), out_dtype=torch.float32)
+        ctx.save_for_backward(
+            weight if ctx.needs_input_grad[0] else None,
+            x if ctx.needs_input_grad[1] else None,
+        )
+        return acc.to(x.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
+        weight, x = ctx.saved_tensors
+        dx = grad @ weight if weight is not None else None
+        dw = grad.t() @ x if x is not None else None
+        return dx, dw, None
+
+
+def _tp_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    tp: int,
+    parallel_mode: str | None,
+    splits: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Match vLLM-Omni TP column/row GEMM partitioning and FP32 reduction order."""
+    if tp <= 1 or parallel_mode is None or x.size(0) == 0:
+        return F.linear(x, weight)
+    if parallel_mode == "column":
+        if splits is None:
+            return torch.cat([torch.mm(x, wi.t()) for wi in weight.chunk(tp, dim=0)], dim=-1)
+        chunks = [part.chunk(tp, dim=0) for part in weight.split(splits, dim=0)]
+        rank_outs = []
+        for r in range(tp):
+            w_r = torch.cat([c[r] for c in chunks], dim=0)
+            rank_outs.append(torch.mm(x, w_r.t()))
+        loc_splits = tuple(s // tp for s in splits)
+        split_outs = [o.split(loc_splits, dim=-1) for o in rank_outs]
+        return torch.cat([torch.cat([split_outs[r][i] for r in range(tp)], dim=-1) for i in range(len(splits))], dim=-1)
+    if parallel_mode == "row":
+        if x.is_cuda and x.dtype != torch.float32:
+            return _RowTPFP32Linear.apply(x, weight, tp)
+        xs = x.chunk(tp, dim=-1)
+        ws = weight.chunk(tp, dim=1)
+        acc = torch.mm(xs[0].float(), ws[0].t().float())
+        for r in range(1, tp):
+            acc = acc + torch.mm(xs[r].float(), ws[r].t().float())
+        return acc.to(x.dtype)
+    raise ValueError(f"Unsupported parallel_mode={parallel_mode!r}")
+
+
 class _MergedLoRA(torch.autograd.Function):
     """Round the merged weight once, as in rollout, without materializing its dense gradient."""
 
     @staticmethod
     def forward(
-        ctx: Any, x: torch.Tensor, weight: torch.Tensor, a: torch.Tensor, b: torch.Tensor, scale: float
+        ctx: Any,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scale: float,
+        tp: int,
+        parallel_mode: str | None,
+        splits: tuple[int, ...] | None,
     ) -> torch.Tensor:
         delta = b @ a
         merged = torch.add(weight, delta, alpha=scale, out=delta).to(weight.dtype)
         del delta
-        need_x, _, need_a, need_b, _ = ctx.needs_input_grad
+        need_x, _, need_a, need_b, *_ = ctx.needs_input_grad
         factor_inputs = (x, a, b) if need_a or need_b else ()
         ctx.save_for_backward(merged if need_x else None, *factor_inputs)
         ctx.scale = scale
-        return F.linear(x, merged)
+        return _tp_linear(x, merged, tp, parallel_mode, splits)
 
     @staticmethod
     def backward(
@@ -47,7 +117,7 @@ class _MergedLoRA(torch.autograd.Function):
         merged, *factor_inputs = ctx.saved_tensors
         dx = grad @ merged if merged is not None else None
         if not factor_inputs:
-            return dx, None, None, None, None
+            return dx, None, None, None, None, None, None, None
 
         x, a, b = factor_inputs
         # Associate the products through the rank dimension. A full gate
@@ -60,11 +130,16 @@ class _MergedLoRA(torch.autograd.Function):
                 da.addmm_((dy @ b).T, rows, alpha=ctx.scale)
             if db is not None:
                 db.addmm_(dy.T, F.linear(rows, a), alpha=ctx.scale)
-        return dx, None, da, db, None
+        return dx, None, da, db, None, None, None, None
 
 
 def project_by_modality(
-    projection: nn.Module, rows: torch.Tensor, row_counts: tuple[int, int, int], groups: int
+    projection: nn.Module,
+    rows: torch.Tensor,
+    row_counts: tuple[int, int, int],
+    groups: int,
+    parallel_mode: str | None = None,
+    splits: tuple[int, ...] | None = None,
 ) -> torch.Tensor:
     """Apply the shared LoRA A and the matching base and LoRA B rows to each modality."""
     if isinstance(projection, LoraLinear):
@@ -83,14 +158,30 @@ def project_by_modality(
         names = ()
     weight_slices = weight.chunk(groups, dim=0)
     parts = rows.split(row_counts) if groups > 1 else (rows,)
+    tp = _rollout_tp_align()
     if names:
         name = names[0]
         a = projection.lora_A[name].weight.float()
         b_slices = projection.lora_B[name].weight.float().chunk(groups, dim=0)
         outputs = [
-            _MergedLoRA.apply(x, w, a, b, projection.scaling[name]) if x.size(0) else F.linear(x, w)
+            _MergedLoRA.apply(x, w, a, b, projection.scaling[name], tp, parallel_mode, splits)
+            if x.size(0)
+            else F.linear(x, w)
             for x, w, b in zip(parts, weight_slices, b_slices, strict=True)
         ]
     else:
-        outputs = [F.linear(x, w) for x, w in zip(parts, weight_slices, strict=True)]
+        outputs = [_tp_linear(x, w, tp, parallel_mode, splits) for x, w in zip(parts, weight_slices, strict=True)]
     return torch.cat(outputs, dim=0) if groups > 1 else outputs[0]
+
+
+def project_tp_linear(
+    projection: nn.Module,
+    rows: torch.Tensor,
+    parallel_mode: str,
+    splits: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Single-modality linear aligned to rollout TP partitioning when MAGI2_ROLLOUT_TP_ALIGN > 1."""
+    tp = _rollout_tp_align()
+    if tp <= 1:
+        return projection(rows)
+    return project_by_modality(projection, rows, (rows.size(0), 0, 0), 1, parallel_mode=parallel_mode, splits=splits)

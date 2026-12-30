@@ -31,7 +31,7 @@ from transformers import PretrainedConfig
 
 from verl_omni.models.magi2.attention import attention_with_sinks
 from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_rope_bands
-from verl_omni.models.magi2.projections import project_by_modality
+from verl_omni.models.magi2.projections import project_by_modality, project_tp_linear
 from verl_omni.pipelines.non_diffusers_model_base import NonDiffusersModelBase
 
 
@@ -101,16 +101,27 @@ class _Attention(nn.Module):
 
     def forward(self, x: torch.Tensor, order: _ModalityOrder, trig: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         z = self.pre_norm(x, order)
-        qkv = project_by_modality(self.linear_qkv, z, order.counts, self.groups)
+        qkv = project_by_modality(
+            self.linear_qkv,
+            z,
+            order.counts,
+            self.groups,
+            parallel_mode="column",
+            splits=(self.q_width, self.kv_width, self.kv_width),
+        )
         q, k, v = (
             t.unflatten(-1, (-1, self.head_dim)) for t in qkv.split((self.q_width, self.kv_width, self.kv_width), -1)
         )
         q = _rotate(self.q_norm(q, order)[order.restore], trig)
         k = _rotate(self.k_norm(k, order)[order.restore], trig)
         attended = attention_with_sinks(q, k, v[order.restore], self.sinks)[order.sort]
-        gate = project_by_modality(self.linear_g, z.float(), order.counts, self.groups).sigmoid().unsqueeze(-1)
+        gate = (
+            project_by_modality(self.linear_g, z.float(), order.counts, self.groups, parallel_mode="column")
+            .sigmoid()
+            .unsqueeze(-1)
+        )
         attenuated = (attended.float() * gate).flatten(1).to(z.dtype)
-        return project_by_modality(self.linear_proj, attenuated, order.counts, self.groups)
+        return project_by_modality(self.linear_proj, attenuated, order.counts, self.groups, parallel_mode="row")
 
 
 def _swiglu(gate_up: torch.Tensor) -> torch.Tensor:
@@ -123,14 +134,24 @@ class _Dense(nn.Module):
     def __init__(self, hidden: int, intermediate: int, groups: int):
         super().__init__()
         self.groups = groups
+        self.intermediate = intermediate
         self.pre_norm = _Norm(hidden, groups)
         self.gate_up_proj = _linear(hidden, 2 * intermediate, groups)
         self.down_proj = _linear(intermediate, hidden, groups)
 
     def forward(self, x: torch.Tensor, order: _ModalityOrder) -> torch.Tensor:
         z = self.pre_norm(x, order)
-        hidden = _swiglu(project_by_modality(self.gate_up_proj, z, order.counts, self.groups))
-        return project_by_modality(self.down_proj, hidden, order.counts, self.groups)
+        hidden = _swiglu(
+            project_by_modality(
+                self.gate_up_proj,
+                z,
+                order.counts,
+                self.groups,
+                parallel_mode="column",
+                splits=(self.intermediate, self.intermediate),
+            )
+        )
+        return project_by_modality(self.down_proj, hidden, order.counts, self.groups, parallel_mode="row")
 
 
 class _Router(nn.Module):
@@ -188,6 +209,8 @@ class _MoE(nn.Module):
     def __init__(self, cfg: Magi2Architecture):
         super().__init__()
         c, e = cfg.hidden, cfg.experts
+        self.shared_intermediate = e.shared_intermediate
+        self.modality_intermediate = e.modality_intermediate
         self.pre_norm = _Norm(c, 3)
         self.split_linear = _linear(c, e.width)
         self.merge_linear = _linear(e.width, c)
@@ -199,10 +222,31 @@ class _MoE(nn.Module):
 
     def forward(self, x: torch.Tensor, order: _ModalityOrder) -> torch.Tensor:
         z = self.pre_norm(x, order)
-        routed = self.merge_linear(self.moe_mlp(self.split_linear(z)))
-        shared = self.shared_down_proj(_swiglu(self.shared_gate_up_proj(z)))
-        hidden = _swiglu(project_by_modality(self.modality_gate_up_proj, z, order.counts, 3))
-        specific = project_by_modality(self.modality_down_proj, hidden, order.counts, 3)
+        routed = project_tp_linear(
+            self.merge_linear,
+            self.moe_mlp(project_tp_linear(self.split_linear, z, parallel_mode="column")),
+            parallel_mode="row",
+        )
+        shared_hidden = _swiglu(
+            project_tp_linear(
+                self.shared_gate_up_proj,
+                z,
+                parallel_mode="column",
+                splits=(self.shared_intermediate, self.shared_intermediate),
+            )
+        )
+        shared = project_tp_linear(self.shared_down_proj, shared_hidden, parallel_mode="row")
+        hidden = _swiglu(
+            project_by_modality(
+                self.modality_gate_up_proj,
+                z,
+                order.counts,
+                3,
+                parallel_mode="column",
+                splits=(self.modality_intermediate, self.modality_intermediate),
+            )
+        )
+        specific = project_by_modality(self.modality_down_proj, hidden, order.counts, 3, parallel_mode="row")
         return routed + (shared + specific)
 
 
