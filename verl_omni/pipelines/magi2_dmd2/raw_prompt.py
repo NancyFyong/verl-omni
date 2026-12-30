@@ -260,12 +260,20 @@ class Magi2OnlineTextEncoder:
         *,
         feature_layer: int = MAGI2_QWEN_FEATURE_LAYER,
         dtype: torch.dtype = torch.bfloat16,
+        offload_to_cpu: bool = False,
+        node_local_group: Any = None,
+        node_src_rank: int | None = None,
+        is_node_encoder_owner: bool = True,
     ) -> None:
         if isinstance(encoder, nn.Module):
             encoder.eval().requires_grad_(False)
         self.encoder = encoder
         self.feature_layer = int(feature_layer)
         self.dtype = dtype
+        self.offload_to_cpu = bool(offload_to_cpu)
+        self._node_local_group = node_local_group
+        self._node_src_rank = node_src_rank
+        self._is_node_encoder_owner = bool(is_node_encoder_owner)
         self.encode_calls = 0
         self.unique_prompts_encoded = 0
         self.total_encode_seconds = 0.0
@@ -328,25 +336,68 @@ class Magi2OnlineTextEncoder:
         self.total_encode_seconds += time.perf_counter() - t0
         return feat, mask_t
 
+    def _encode_unique_texts_with_offload(
+        self, unique_texts: list[str], dev: torch.device
+    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+        # Stage frozen Qwen3.5-27B onto GPU only for the encode burst, then immediately return to CPU.
+        out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+        moved = False
+        if self.offload_to_cpu and isinstance(self.encoder, nn.Module) and dev.type == "cuda":
+            self.encoder.to(dev)
+            moved = True
+        try:
+            for text in unique_texts:
+                self.unique_prompts_encoded += 1
+                feat, mask = self._encode_one_uncached(text, dev)
+                out[text] = (feat.cpu(), mask.cpu()) if self._node_local_group is not None else (feat, mask)
+        finally:
+            if moved:
+                self.encoder.to("cpu")
+                torch.cuda.empty_cache()
+        return out
+
+    def _encode_list(self, prompts: Sequence[str], dev: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        texts = [str(p) for p in prompts]
+        if self._node_local_group is not None:
+            import torch.distributed as dist
+
+            world_local = dist.get_world_size(self._node_local_group)
+            gathered_prompts: list[list[str] | None] = [None] * world_local
+            dist.all_gather_object(gathered_prompts, texts, group=self._node_local_group)
+            if self._is_node_encoder_owner:
+                uniq: list[str] = []
+                seen: set[str] = set()
+                for group_texts in gathered_prompts:
+                    for t in group_texts or ():
+                        if t not in seen:
+                            seen.add(t)
+                            uniq.append(t)
+                encoded_map = self._encode_unique_texts_with_offload(uniq, dev)
+            else:
+                encoded_map = None
+            box = [encoded_map]
+            dist.broadcast_object_list(box, src=self._node_src_rank, group=self._node_local_group)
+            shared_map: dict[str, tuple[torch.Tensor, torch.Tensor]] = box[0]
+            return [
+                (shared_map[t][0].to(device=dev, dtype=self.dtype), shared_map[t][1].to(device=dev, dtype=torch.bool))
+                for t in texts
+            ]
+
+        uniq_local = list(dict.fromkeys(texts))
+        local_map = self._encode_unique_texts_with_offload(uniq_local, dev)
+        return [local_map[t] for t in texts]
+
     def encode_single(self, prompt: str, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode one raw prompt into non-inference BF16 ``[1, L, D]`` and bool ``[1, L]``."""
         dev = torch.device(device)
-        self.unique_prompts_encoded += 1
-        return self._encode_one_uncached(prompt, dev)
+        return self._encode_list([prompt], dev)[0]
 
     def encode_batch(self, prompts: Sequence[str], device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode a batch of raw prompts, deduplicating identical prompts within the batch only."""
         if not prompts:
             raise ValueError("Cannot encode an empty prompt batch.")
         dev = torch.device(device)
-        batch_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        encoded: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for raw_prompt in prompts:
-            text = str(raw_prompt)
-            if text not in batch_cache:
-                self.unique_prompts_encoded += 1
-                batch_cache[text] = self._encode_one_uncached(text, dev)
-            encoded.append(batch_cache[text])
+        encoded = self._encode_list(prompts, dev)
 
         hidden = encoded[0][0].shape[-1]
         max_len = max(item[0].shape[1] for item in encoded)
@@ -398,10 +449,52 @@ def get_or_init_magi2_text_encoder(engine: Any, device: torch.device) -> Magi2On
             "MAGI-2 on-demand raw-prompt encoding could not locate Qwen3.5-27B text_encoder; "
             "set actor_rollout_ref.model.override_config.text_encoder_path or provide <model_path>/text_encoder."
         )
-    encoder_device = device
-    if isinstance(override_cfg, Mapping) and override_cfg.get("text_encoder_device"):
-        encoder_device = torch.device(str(override_cfg["text_encoder_device"]))
-    wrapped = Magi2OnlineTextEncoder.from_pretrained(encoder_path, device=encoder_device, dtype=torch.bfloat16)
+    raw_te_dev = (
+        str(override_cfg["text_encoder_device"])
+        if isinstance(override_cfg, Mapping) and override_cfg.get("text_encoder_device")
+        else None
+    )
+    if raw_te_dev == "cuda_offload_node0":
+        import os
+        import torch.distributed as dist
+
+        if dist.is_initialized():
+            world_size = dist.get_world_size()
+            rank = dist.get_rank()
+            local_world_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", os.environ.get("LOCAL_WORLD_SIZE", "1")))
+            local_rank = int(os.environ.get("SLURM_LOCALID", os.environ.get("LOCAL_RANK", str(rank % max(1, local_world_size)))))
+            num_nodes = max(1, world_size // max(1, local_world_size))
+            my_node = rank // max(1, local_world_size)
+            node_group = None
+            node_src = my_node * local_world_size
+            for n_idx in range(num_nodes):
+                ranks = list(range(n_idx * local_world_size, min(world_size, (n_idx + 1) * local_world_size)))
+                grp = dist.new_group(ranks=ranks)
+                if n_idx == my_node:
+                    node_group = grp
+            is_owner = local_rank == 0
+            if is_owner:
+                base_wrap = Magi2OnlineTextEncoder.from_pretrained(encoder_path, device="cpu", dtype=torch.bfloat16)
+                enc_mod = base_wrap.encoder
+            else:
+                enc_mod = None
+            wrapped = Magi2OnlineTextEncoder(
+                enc_mod,
+                offload_to_cpu=True,
+                node_local_group=node_group,
+                node_src_rank=node_src,
+                is_node_encoder_owner=is_owner,
+            )
+        else:
+            base_wrap = Magi2OnlineTextEncoder.from_pretrained(encoder_path, device="cpu", dtype=torch.bfloat16)
+            base_wrap.offload_to_cpu = True
+            wrapped = base_wrap
+    elif raw_te_dev == "cuda_offload":
+        wrapped = Magi2OnlineTextEncoder.from_pretrained(encoder_path, device="cpu", dtype=torch.bfloat16)
+        wrapped.offload_to_cpu = True
+    else:
+        encoder_device = torch.device(raw_te_dev) if raw_te_dev else device
+        wrapped = Magi2OnlineTextEncoder.from_pretrained(encoder_path, device=encoder_device, dtype=torch.bfloat16)
     engine._magi2_text_encoder = wrapped
     return wrapped
 
