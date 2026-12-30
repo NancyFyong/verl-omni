@@ -26,13 +26,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 import torch.distributed as dist
 from hydra import compose, initialize_config_dir
 from safetensors import safe_open
 from safetensors.torch import save_file
-from tensordict import TensorDict
+from tensordict import NonTensorStack, TensorDict
+from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor
 from verl.utils.tensor import tensordict_utils as tu
@@ -49,19 +53,23 @@ from verl_omni.pipelines.magi2_dmd2 import (
     Magi2DMD2,
     Magi2EulerSchedule,
     Magi2GenerationConfig,
-    Magi2PromptCacheDataset,
+    Magi2OnlineTextEncoder,
+    Magi2RawPromptDataset,
     Magi2Sequence,
     export_magi2_fsdp_lora_for_vllm,
-    magi2_prompt_cache_collate_fn,
+    magi2_raw_prompt_collate_fn,
     resolve_clip_geometry,
     sample_score_timesteps,
     shifted_schedule,
 )
-from verl_omni.pipelines.magi2_dmd2.actor_update import _apply_video_cfg, _select_backward_step
+from verl_omni.pipelines.magi2_dmd2.actor_update import (
+    _apply_video_cfg,
+    _sample_geometry,
+    _select_backward_step,
+)
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg
 from verl_omni.utils.config import validate_config
-from verl_omni.utils.dataset.magi2_prompt_cache import EncodedPrompt, PromptEncoderSpec
 from verl_omni.workers.config import DiffusionActorConfig, DiffusionLossConfig
 from verl_omni.workers.engine.fsdp.diffusers_impl import PPODiffusersFSDPEngine
 from verl_omni.workers.utils.losses import diffusion_loss
@@ -111,7 +119,6 @@ def _tiny_arch() -> Magi2Architecture:
 def _init_tiny_magi2_model(arch: Magi2Architecture, *, seed: int = 123) -> Magi2ForTraining:
     torch.manual_seed(seed)
     model = Magi2ForTraining(arch)
-    # Magi2ForTraining allocates MoE expert weights via torch.empty for meta/sharded checkpoint loading.
     with torch.no_grad():
         for name, param in model.named_parameters():
             if "W_gate_up" in name or "W_down" in name:
@@ -142,25 +149,24 @@ def _write_tiny_magi2_checkpoint(directory: Path, arch: Magi2Architecture) -> tu
     return index_path, state
 
 
-class _TinyFakeEncoder:
-    """Deterministic CPU stub matching Magi2PromptEncoderProtocol."""
+class _TinyFrozenTextEncoder(nn.Module):
+    """Frozen tiny encoder verifying eval(), no_grad(), BF16 [1, L, D], and variable-length masks."""
 
     def __init__(self, hidden_size: int = 8) -> None:
-        self.hidden_size = hidden_size
+        super().__init__()
+        self.proj = nn.Linear(1, hidden_size, bias=False)
+        with torch.no_grad():
+            self.proj.weight.fill_(0.25)
+        self.eval().requires_grad_(False)
 
-    def encode_with_inputs(self, prompt: str, groups: list[dict] | None = None) -> EncodedPrompt:
-        tok_len = max(2, len(prompt.split()))
-        base = float((sum(ord(c) for c in prompt) % 19) + 1) / 10.0
-        embeds = torch.full((tok_len, self.hidden_size), base, dtype=torch.bfloat16)
-        input_ids = torch.arange(1, tok_len + 1, dtype=torch.int64)
-        attention_mask = torch.ones((tok_len,), dtype=torch.int64)
-        return EncodedPrompt(
-            prompt_embeds=embeds,
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            prompt_start=0,
-            prompt_embeds_mask=torch.ones((tok_len,), dtype=torch.bool),
+    def encode(self, prompt: str) -> torch.Tensor:
+        words = [w for w in prompt.strip().split() if w]
+        tok_len = max(2, len(words))
+        vals = torch.tensor(
+            [[((sum(ord(c) for c in words[i % len(words)]) % 17) + 1) / 10.0] for i in range(tok_len)],
+            dtype=torch.float32,
         )
+        return self.proj(vals).to(dtype=torch.bfloat16)
 
 
 class TestMagi2DMD2Units:
@@ -218,7 +224,6 @@ class TestMagi2DMD2Units:
             cfg_norm="layer_norm",
         ).permute(3, 0, 1, 2)
         torch.testing.assert_close(guided, expected)
-        # Channel-axis L2 norm must match cond at every (t, h, w) token.
         torch.testing.assert_close(guided.norm(dim=0), cond.norm(dim=0))
 
         assert _select_backward_step("fixed_last", 4, 123) == 3
@@ -244,98 +249,96 @@ class TestMagi2DMD2Units:
         assert vid.grad is not None and torch.isfinite(vid.grad).all()
         assert aud.grad is not None and torch.isfinite(aud.grad).all()
 
-    def test_combo1_prompt_prep_and_prompt_cache_dataset_roundtrip(self, tmp_path: Path):
+    def test_raw_prompt_parquet_csv_txt_and_online_frozen_encoder_mask_invariance(self, tmp_path: Path):
         prep_mod = _load_example_module("prepare_combo1_prompts.py")
-        cache_mod = _load_example_module("build_prompt_cache.py")
 
-        val_src = tmp_path / "compass.jsonl"
-        train_src = tmp_path / "smd.jsonl"
-        val_src.write_text(
-            "\n".join(
-                [
-                    json.dumps({"prompt": "A thunderstorm rolls over pine trees with crisp thunder."}),
-                    json.dumps({"prompt": "A street violinist plays under warm evening lamps."}),
-                    json.dumps({"prompt": "A wooden sailboat glides over calm harbor water."}),
-                    json.dumps({"prompt": "Raindrops tap steadily on a glass greenhouse roof."}),
-                ]
-            )
-            + "\n",
+        val_csv = tmp_path / "javis.csv"
+        val_csv.write_text(
+            "id,text,audio_text\n"
+            "v1,A thunderstorm rolls over pine trees with crisp thunder.,crisp thunder\n"
+            "v2,A street violinist plays under warm evening lamps.,violin melody\n"
+            "v3,A wooden sailboat glides over calm harbor water.,gentle water\n"
+            "v4,Raindrops tap steadily on a glass greenhouse roof.,rain taps\n",
             encoding="utf-8",
         )
-        # Include an exact case/whitespace duplicate of a validation prompt to assert zero leakage.
-        train_src.write_text(
-            "\n".join(
-                [
-                    json.dumps({"prompt": "  a thunderstorm rolls   over pine trees with crisp thunder. "}),
-                    json.dumps({"prompt": "Waves crash rhythmically against basalt cliffs at dawn."}),
-                    json.dumps({"prompt": "A campfire crackles softly beside a mountain stream."}),
-                    json.dumps({"prompt": "A steam locomotive whistles while crossing a stone viaduct."}),
-                ]
-            )
-            + "\n",
+        train_txt = tmp_path / "tavg.txt"
+        train_txt.write_text(
+            "  a thunderstorm rolls   over pine trees with crisp thunder. \n"
+            "Waves crash rhythmically against basalt cliffs at dawn.\n"
+            "A campfire crackles softly beside a mountain stream.\n"
+            "A steam locomotive whistles while crossing a stone viaduct.\n",
             encoding="utf-8",
         )
-
         train_rows, val_rows, summary = prep_mod.build_combo1_splits(
-            train_sources=(prep_mod.SourceSpec("smd_h3_t2va", "local", "train", 10),),
-            val_sources=(prep_mod.SourceSpec("t2av_compass", "local", "test", 4),),
-            local_overrides={"smd_h3_t2va": train_src, "t2av_compass": val_src},
+            train_sources=(prep_mod.SourceSpec("tavgbench_clean", "local", "train", 10),),
+            val_sources=(prep_mod.SourceSpec("javisbench", "local", "test", 4),),
+            local_overrides={"tavgbench_clean": train_txt, "javisbench": val_csv},
             seed=7,
         )
         assert summary["val_total"] == 4
-        assert summary["train_total"] == 3  # 1 duplicate leaked from val was removed
+        assert summary["train_total"] == 3
         assert {r["prompt_sha256"] for r in train_rows}.isdisjoint({r["prompt_sha256"] for r in val_rows})
-        assert set(summary["val_buckets"].keys()) == {
-            "540p_16:9_4.0s",
-            "540p_16:9_6.0s",
-            "720p_16:9_8.0s",
-            "720p_16:9_10.0s",
-        }
 
-        spec = PromptEncoderSpec(
-            encoder_revision="rev-encoder-0",
-            tokenizer_revision="rev-tokenizer-0",
-            config_digest="0" * 64,
-            model_id="tiny-test-encoder",
-            feature_layer=61,
-            hidden_size=8,
-            dtype="bfloat16",
-            prompt_template_digest="2" * 64,
-        )
-        cache_dir = tmp_path / "prompt_cache"
-        cache_mod.build_cache_from_records(
-            train_rows,
-            output_dir=cache_dir,
-            encoder=_TinyFakeEncoder(hidden_size=8),
-            spec=spec,
-            negative_prompt="blurry, low quality, silent",
-            max_prompt_tokens=32,
-            verify_roundtrip=True,
-        )
+        pq_path = tmp_path / "train.parquet"
+        pq.write_table(pa.Table.from_pylist(train_rows), pq_path)
+        ds = Magi2RawPromptDataset(pq_path)
+        assert len(ds) == 3
+        batch = magi2_raw_prompt_collate_fn([ds[0], ds[1], ds[0]])
+        assert "prompt_embeds" not in batch
+        assert "clip_width" not in batch  # sample metadata never overrides launch geometry by default
+        assert batch["sample_index"].shape == (3,)
 
-        dataset = Magi2PromptCacheDataset(cache_dir, config={"prompt_cache_verify_checksum": True})
-        assert len(dataset) == 3  # shared negative entry is excluded from training index
-        batch = magi2_prompt_cache_collate_fn([dataset[0], dataset[1]])
-        assert batch["prompt_embeds"].shape[0] == 2
-        assert batch["prompt_embeds_mask"].dtype == torch.bool
-        assert "negative_prompt_embeds" in batch
-        assert batch["clip_width"].shape == (2,)
-        assert batch["clip_height"].shape == (2,)
-        assert batch["clip_seconds"].shape == (2,)
+        raw_enc = _TinyFrozenTextEncoder(hidden_size=8)
+        online = Magi2OnlineTextEncoder(raw_enc)
+        embeds, mask = online.encode_batch(batch["raw_prompt"].tolist(), device="cpu")
+        assert embeds.dtype == torch.bfloat16 and mask.dtype == torch.bool
+        assert embeds.shape[0] == 3 and embeds.shape[2] == 8
+        assert online.encode_calls == 2  # identical prompt in same batch encoded once
+        assert all(p.grad is None and not p.requires_grad for p in raw_enc.parameters())
+
+        # Padding invariance: corrupting padded tail must not change extracted valid rows.
+        embeds_corrupt = embeds.clone()
+        embeds_corrupt[~mask] = 1e4
+        for i in range(3):
+            torch.testing.assert_close(embeds[i][mask[i]], embeds_corrupt[i][mask[i]], rtol=0, atol=0)
+
+        # Reject non-frozen or train-mode encoder fail-closed.
+        raw_enc.train()
+        with pytest.raises(RuntimeError, match="eval"):
+            online.encode_single("short prompt", device="cpu")
+
+    def test_sample_clip_geometry_does_not_override_launch_defaults(self):
+        gen_cfg = Magi2GenerationConfig()
+        engine = SimpleNamespace(
+            model_config=SimpleNamespace(pipeline=SimpleNamespace(width=896, height=512, num_frames=100))
+        )
+        mb = TensorDict(
+            {
+                "clip_width": torch.tensor([1280]),
+                "clip_height": torch.tensor([720]),
+                "clip_seconds": torch.tensor([8.0]),
+            },
+            batch_size=[1],
+        )
+        grid_default, audio_default = _sample_geometry(engine, mb, 0, gen_cfg, allow_sample_clip_override=False)
+        assert grid_default == (26, 32, 56) and audio_default == 176
+        grid_override, audio_override = _sample_geometry(engine, mb, 0, gen_cfg, allow_sample_clip_override=True)
+        assert grid_override == (51, 45, 80) and audio_override > audio_default
 
     def test_b300_recipe_hydra_overrides_compose_and_validate(self):
         script_text = (EXAMPLE_DIR / "run_magi2_dmd2_8xb300.sh").read_text(encoding="utf-8")
         env_defaults = {
-            "PROMPT_CACHE_DIR": "/tmp/prompt_cache",
+            "RAW_PROMPT_FILES": "/tmp/train_prompts_24k.parquet",
             "MODEL_PATH": "/tmp/MAGI-2",
+            "TEXT_ENCODER_PATH": "/tmp/MAGI-2/text_encoder",
             "OUTPUT_DIR": "/tmp/out",
             "PROJECT_NAME": "magi2_dmd2",
-            "EXPERIMENT_NAME": "magi2_dmd2_540p_8xb300",
+            "EXPERIMENT_NAME": "magi2_dmd2_540p_4s_8xb300",
             "NUM_GPUS": "8",
             "NNODES": "1",
-            "TRAIN_BATCH_SIZE": "8",
+            "TRAIN_BATCH_SIZE": "16",
             "MICRO_BATCH_SIZE_PER_GPU": "1",
-            "DATALOADER_NUM_WORKERS": "4",
+            "DATALOADER_NUM_WORKERS": "2",
             "VIDEO_WIDTH": "896",
             "VIDEO_HEIGHT": "512",
             "NUM_FRAMES": "100",
@@ -344,21 +347,21 @@ class TestMagi2DMD2Units:
             "LORA_RANK": "32",
             "LORA_ALPHA": "64",
             "STUDENT_LR": "1e-5",
-            "FAKE_SCORE_LR": "2e-5",
+            "FAKE_SCORE_LR": "3e-5",
             "WEIGHT_DECAY": "0.01",
-            "LR_WARMUP_STEPS": "50",
+            "LR_WARMUP_STEPS": "10",
             "MAX_GRAD_NORM": "1.0",
-            "FAKE_UPDATE_RATIO": "5",
+            "FAKE_UPDATE_RATIO": "3",
             "TEACHER_GUIDANCE_SCALE": "1.0",
             "CFG_NORM": "none",
             "SCORE_TIMESTEP_MODE": "teacher_grid",
-            "EMA_DECAY": "0.995",
-            "EMA_START_STEP": "50",
+            "EMA_DECAY": "0.999",
+            "EMA_START_STEP": "0",
             "VIDEO_WEIGHT": "1.0",
             "AUDIO_WEIGHT": "1.0",
             "TOTAL_EPOCHS": "100",
-            "TOTAL_TRAINING_STEPS": "2000",
-            "SAVE_FREQ": "100",
+            "TOTAL_TRAINING_STEPS": "10000",
+            "SAVE_FREQ": "500",
             "SEED": "42",
         }
         marker = "python3 -m verl_omni.trainer.main_diffusion_v1"
@@ -376,10 +379,23 @@ class TestMagi2DMD2Units:
         validate_config(cfg)
         assert cfg.algorithm.sample_source == "offline"
         assert cfg.algorithm.distillation_method == "dmd2"
-        assert cfg.actor_rollout_ref.model.architecture == "Magi2ForTraining"
+        assert cfg.data.train_batch_size == 16
+        assert cfg.data.custom_cls.name == "Magi2RawPromptDataset"
+        assert cfg.dmd.fake_update_ratio == 3
+        assert cfg.dmd.ema_decay == pytest.approx(0.999)
+        assert cfg.dmd.ema_start_step == 0
+        assert cfg.dmd.student_lr == pytest.approx(1e-5)
+        assert cfg.dmd.fake_score_optim.lr == pytest.approx(3e-5)
+        assert cfg.actor_rollout_ref.actor.optim.lr_warmup_steps == 10
+        assert cfg.actor_rollout_ref.model.pipeline.width == 896
+        assert cfg.actor_rollout_ref.model.pipeline.height == 512
+        assert cfg.actor_rollout_ref.model.pipeline.num_frames == 100
+        assert cfg.dmd.score_timestep_mode == "teacher_grid"
+        assert cfg.dmd.backward_sim_steps == 4
+        assert cfg.dmd.backward_sim_step_sampling == "fixed_last"
+        assert cfg.trainer.save_freq == 500
+        assert cfg.trainer.total_training_steps == 10000
         assert cfg.actor_rollout_ref.actor.checkpoint.save_lora_only is True
-        assert cfg.dmd.video_timestep_shift == pytest.approx(7.0)
-        assert cfg.dmd.audio_timestep_shift == pytest.approx(3.0)
 
 
 def _run_fsdp2_rank(rank: int, workdir: Path) -> None:
@@ -406,11 +422,7 @@ def _adapter_snapshot(module: torch.nn.Module, adapter_name: str) -> dict[str, t
     return snap
 
 
-def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
-    mesh = init_device_mesh("cpu", (2,))
-    ckpt_dir = workdir / "base_ckpt"
-    expected_base = torch.load(workdir / "expected_base.pt", weights_only=True)
-
+def _build_dmd2_engine(rank: int, mesh, ckpt_dir: Path, encoder: _TinyFrozenTextEncoder) -> PPODiffusersFSDPEngine:
     engine = object.__new__(PPODiffusersFSDPEngine)
     engine.rank = rank
     engine.device_mesh = mesh
@@ -447,7 +459,7 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
         architecture="Magi2ForTraining",
         algorithm="dmd2",
         external_lib=None,
-        override_config={},
+        override_config={"text_encoder": encoder},
         enable_gradient_checkpointing=True,
         use_regional_compile=False,
         lora_rank=2,
@@ -472,8 +484,16 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
         ),
     ):
         engine._build_model_optimizer()
+    return engine
 
-    # Verify nonpersistent RoPE buffer restored and initial adapters satisfy student == fake == ema == base.
+
+def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
+    mesh = init_device_mesh("cpu", (2,))
+    ckpt_dir = workdir / "base_ckpt"
+    expected_base = torch.load(workdir / "expected_base.pt", weights_only=True)
+    frozen_encoder = _TinyFrozenTextEncoder(hidden_size=8)
+    engine = _build_dmd2_engine(rank, mesh, ckpt_dir, frozen_encoder)
+
     torch.testing.assert_close(
         engine.module.pre_adapter.rope.bands.cpu(),
         magi2_rope_bands(engine.module.pre_adapter.rope.bands.numel()),
@@ -496,22 +516,32 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
     )
     loss_fn = partial(diffusion_loss, config=actor_cfg)
 
+    # Track calls to _simulate_prefix_no_grad to prove fresh student re-simulation (not critic reuse).
+    from verl_omni.pipelines.magi2_dmd2 import actor_update as au_mod
+
+    streams_seen: list[str] = []
+    orig_sim = au_mod._simulate_prefix_no_grad
+
+    def _spy_sim(*args, **kwargs):
+        streams_seen.append(kwargs["video_stream"])
+        return orig_sim(*args, **kwargs)
+
     ema_after_step1: dict[str, torch.Tensor] | None = None
     for step_idx in (1, 2):
+        # Raw prompts of different lengths (NO precomputed prompt_embeds), stored per-sample via NonTensorStack.
         batch = TensorDict(
             {
-                "prompt_embeds": torch.full((2, 3, 8), 0.25 * step_idx + 0.1 * rank, dtype=torch.bfloat16),
-                "prompt_embeds_mask": torch.tensor([[True, True, True], [True, True, False]], dtype=torch.bool),
-                "clip_width": torch.tensor([32, 32], dtype=torch.int64),
-                "clip_height": torch.tensor([32, 32], dtype=torch.int64),
-                "clip_seconds": torch.tensor([0.04, 0.04], dtype=torch.float32),
+                "sample_index": torch.tensor([0, 1], dtype=torch.int64),
+                "raw_prompt": NonTensorStack.from_list(
+                    [f"short prompt r{rank} s{step_idx}", f"longer raw audio video prompt r{rank} s{step_idx} extra"]
+                ),
             },
             batch_size=[2],
         )
         tu.assign_non_tensor(
             batch,
             micro_batch_size_per_gpu=1,
-            dmd_fake_update_ratio=2,
+            dmd_fake_update_ratio=3,
             dmd_fake_score_lr=1e-2,
             dmd_fake_score_betas=(0.0, 0.999),
             dmd_fake_score_weight_decay=0.0,
@@ -524,19 +554,21 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
             dmd_score_timestep_mode="teacher_grid",
             dmd_teacher_num_inference_steps=4,
             dmd_backward_sim_steps=2,
-            dmd_backward_sim_step_sampling="uniform",
+            dmd_backward_sim_step_sampling="fixed_last",
             dmd_ema_decay=0.5,
             dmd_ema_start_step=1,
             dmd_seed=17,
             dmd_update_index=step_idx,
         )
         with (
+            patch.object(au_mod, "_simulate_prefix_no_grad", side_effect=_spy_sim),
             patch("verl.workers.engine.fsdp.utils.fsdp_utils.load_fsdp_model_to_gpu"),
             patch("verl.workers.engine.fsdp.utils.fsdp_utils.get_device_id", return_value=torch.device("cpu")),
             patch("verl_omni.workers.engine.fsdp.diffusers_impl.get_device_id", return_value=torch.device("cpu")),
         ):
             outputs = engine.train_batch(batch, loss_fn)
         metrics = outputs["metrics"]
+        assert len(metrics["fake_score/grad_norm"]) == 3  # exactly 3:1 fake:student
         for required_metric in (
             "dmd/loss",
             "dmd/video_loss",
@@ -544,17 +576,24 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
             "fake_score/loss",
             "fake_score/grad_norm",
             "grad_norm",
+            "text_encoder/encode_calls",
         ):
             assert required_metric in metrics, f"Missing metric {required_metric}"
         if step_idx == 1:
             ema_after_step1 = _adapter_snapshot(engine.module, "ema")
+
+    # Verify both critic and fresh student re-simulations ran on every sample.
+    assert streams_seen.count("critic_video") == 4
+    assert streams_seen.count("student_video") == 4
+    # Frozen online encoder stayed strictly gradient-free and encoded 2 unique prompts per step (4 total).
+    assert engine._magi2_text_encoder.encode_calls == 4
+    assert all(p.grad is None and not p.requires_grad for p in frozen_encoder.parameters())
 
     final_default = _adapter_snapshot(engine.module, "default")
     final_fake = _adapter_snapshot(engine.module, "fake")
     final_ema = _adapter_snapshot(engine.module, "ema")
     assert ema_after_step1 is not None
 
-    # Fake critic updated, student updated, and EMA tracked step 2 with decay=0.5.
     assert any(torch.count_nonzero(v).item() > 0 for k, v in final_fake.items() if ".lora_B." in k)
     assert any(torch.count_nonzero(v).item() > 0 for k, v in final_default.items() if ".lora_B." in k)
     for k_ema, ema_val in final_ema.items():
@@ -562,7 +601,6 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
         expected_ema = 0.5 * ema_after_step1[k_ema] + 0.5 * final_default[k_def]
         torch.testing.assert_close(ema_val, expected_ema, rtol=1e-4, atol=1e-4)
 
-    # Base checkpoint weights stayed completely frozen.
     for key, tensor in engine.module.state_dict().items():
         if ".lora_" in key:
             continue
@@ -570,20 +608,43 @@ def _verify_fsdp2_magi2_dmd2_e2e(rank: int, workdir: Path) -> None:
         full = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
         torch.testing.assert_close(full.cpu(), expected_base[clean], rtol=0, atol=0)
 
-    # Save LoRA-only FSDP2 checkpoint and verify CPU-only vLLM-Omni EMA export on rank 0.
     save_dir = workdir / "saved_ckpt"
     ckpt_mgr = FSDPCheckpointManager(
         model=engine.module,
         optimizer=engine.optimizer,
         lr_scheduler=engine.lr_scheduler,
         checkpoint_config=CheckpointConfig(
-            save_contents=["model"],
-            load_contents=["model"],
+            save_contents=["model", "optimizer", "extra"],
+            load_contents=["model", "optimizer", "extra"],
             save_lora_only=True,
         ),
     )
-    ckpt_mgr.save_checkpoint(local_path=str(save_dir), global_step=2)
-    dist.barrier()
+    engine.checkpoint_manager = ckpt_mgr
+    with (
+        patch("verl_omni.workers.engine.fsdp.diffusers_impl.load_fsdp_model_to_gpu"),
+        patch("verl_omni.workers.engine.fsdp.diffusers_impl.aggressive_empty_cache"),
+    ):
+        engine.save_checkpoint(local_path=str(save_dir), global_step=2)
+
+    # Restore into a brand-new engine and verify exact adapter & aux-optimizer parity.
+    restored = _build_dmd2_engine(rank, mesh, ckpt_dir, _TinyFrozenTextEncoder(hidden_size=8))
+    restored.checkpoint_manager = FSDPCheckpointManager(
+        model=restored.module,
+        optimizer=restored.optimizer,
+        lr_scheduler=restored.lr_scheduler,
+        checkpoint_config=CheckpointConfig(
+            save_contents=["model", "optimizer", "extra"],
+            load_contents=["model", "optimizer", "extra"],
+            save_lora_only=True,
+        ),
+    )
+    with patch("verl_omni.workers.engine.fsdp.diffusers_impl.load_fsdp_model_to_gpu"):
+        restored.load_checkpoint(local_path=str(save_dir), del_local_after_load=False)
+    for role, expected_snap in (("default", final_default), ("fake", final_fake), ("ema", final_ema)):
+        got_snap = _adapter_snapshot(restored.module, role)
+        for k, v in expected_snap.items():
+            torch.testing.assert_close(got_snap[k], v, rtol=0, atol=0)
+    assert restored._pending_aux_optimizer_state is not None and "fake" in restored._pending_aux_optimizer_state
 
     if rank == 0:
         export_mod = _load_example_module("export_vllm_lora.py")

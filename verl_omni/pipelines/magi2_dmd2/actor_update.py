@@ -28,6 +28,7 @@ from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg, velocity_to_x0
 
+from .raw_prompt import resolve_batch_prompt_embeds
 from .sampler import Magi2EulerSchedule, sample_noise, sample_score_timesteps
 from .sequence import Magi2GenerationConfig, Magi2Sequence, resolve_clip_geometry
 
@@ -145,7 +146,6 @@ def _resolve_gen_config(engine: Any) -> Magi2GenerationConfig:
     video_channels = int(arch.get("video_channels", 48))
     audio_channels = int(arch.get("audio_channels", 64))
     packed_width = int(arch.get("hidden", 6144)) * int(arch.get("streams", 4))
-    # Released MAGI-2 uses 64-dim sinusoidal time features; shrink cleanly for tiny CPU test models.
     time_channel_dim = 64 if packed_width >= 64 else max(2, (packed_width // 2) & ~1)
     return Magi2GenerationConfig(
         fps=fps,
@@ -160,20 +160,22 @@ def _sample_geometry(
     micro_batch: TensorDict,
     sample_idx: int,
     gen_cfg: Magi2GenerationConfig,
+    *,
+    allow_sample_clip_override: bool = False,
 ) -> tuple[tuple[int, int, int], int]:
     pipeline_cfg = getattr(engine.model_config, "pipeline", None)
-    if "clip_width" in micro_batch and "clip_height" in micro_batch:
+    if allow_sample_clip_override and "clip_width" in micro_batch and "clip_height" in micro_batch:
         width = int(micro_batch["clip_width"][sample_idx].item())
         height = int(micro_batch["clip_height"][sample_idx].item())
     else:
         width = int(getattr(pipeline_cfg, "width", 896) or 896)
         height = int(getattr(pipeline_cfg, "height", 512) or 512)
 
-    if "clip_seconds" in micro_batch:
+    if allow_sample_clip_override and "clip_seconds" in micro_batch:
         seconds = float(micro_batch["clip_seconds"][sample_idx].item())
     else:
         num_frames = int(getattr(pipeline_cfg, "num_frames", 100) or 100)
-        seconds = float(num_frames) / float(gen_cfg.fps) if num_frames > 1 else 4.0
+        seconds = float(num_frames) / float(gen_cfg.fps) if num_frames > 0 else 4.0
 
     return resolve_clip_geometry(width=width, height=height, seconds=seconds, gen_config=gen_cfg)
 
@@ -197,6 +199,41 @@ def _select_backward_step(step_sampling: str, num_steps: int, step_seed: int) ->
     raise ValueError(f"Unsupported backward_sim_step_sampling: {step_sampling!r}")
 
 
+def _simulate_prefix_no_grad(
+    engine: Any,
+    seq: Magi2Sequence,
+    schedule: Magi2EulerSchedule,
+    *,
+    grid: tuple[int, int, int],
+    audio_len: int,
+    gen_cfg: Magi2GenerationConfig,
+    k_idx: int,
+    sample_seed: int,
+    video_stream: str,
+    audio_stream: str,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, float, float]:
+    """Run ``k_idx`` no-grad Euler steps from fresh noise under the ``default`` student adapter."""
+    cur_v = sample_noise(
+        (gen_cfg.video_latent_channels, *grid), seed=sample_seed, stream=video_stream, device=device
+    )
+    cur_a = sample_noise(
+        (audio_len, gen_cfg.audio_latent_channels), seed=sample_seed, stream=audio_stream, device=device
+    )
+    with torch.no_grad(), engine.use_adapter("default"):
+        for step_i in range(k_idx):
+            v_v, v_a = seq.forward(
+                engine.module,
+                cur_v,
+                float(schedule.video_ts[step_i].item()),
+                cur_a,
+                float(schedule.audio_ts[step_i].item()),
+            )
+            cur_v = cur_v - v_v * schedule.video_delta[step_i]
+            cur_a = cur_a - v_a * schedule.audio_delta[step_i]
+    return cur_v, cur_a, float(schedule.video_ts[k_idx].item()), float(schedule.audio_ts[k_idx].item())
+
+
 def _prepare_microbatch(
     engine: Any,
     micro_batch: TensorDict,
@@ -210,14 +247,10 @@ def _prepare_microbatch(
     update_index: int,
     micro_idx: int,
     device: torch.device,
+    allow_sample_clip_override: bool,
 ) -> list[dict[str, Any]]:
-    prompt_embeds, prompt_mask = engine._prepare_prompt_tensor(
-        tu.get(micro_batch, "prompt_embeds"),
-        tu.get(micro_batch, "prompt_embeds_mask"),
-        "prompt_embeds",
-    )
-    if prompt_embeds is None:
-        raise KeyError("MAGI-2 DMD2 micro-batch is missing 'prompt_embeds'.")
+    # Encode raw prompts once per microbatch (reused by critic, student, and teacher without re-encoding).
+    prompt_embeds, prompt_mask = resolve_batch_prompt_embeds(engine, micro_batch, device)
     neg_embeds, neg_mask = engine._prepare_prompt_tensor(
         tu.get(micro_batch, "negative_prompt_embeds"),
         tu.get(micro_batch, "negative_prompt_embeds_mask"),
@@ -225,7 +258,7 @@ def _prepare_microbatch(
     )
     if guidance_scale != 1.0 and neg_embeds is None:
         raise ValueError(
-            f"MAGI-2 teacher_guidance_scale={guidance_scale} != 1.0 requires 'negative_prompt_embeds' in the cache."
+            f"MAGI-2 teacher_guidance_scale={guidance_scale} != 1.0 requires 'negative_prompt_embeds'."
         )
 
     batch_size = int(prompt_embeds.shape[0])
@@ -235,7 +268,13 @@ def _prepare_microbatch(
     with torch.no_grad(), engine.use_adapter("default"):
         for sample_idx in range(batch_size):
             text = _extract_valid_text(prompt_embeds, prompt_mask, sample_idx).to(device=device)
-            grid, audio_len = _sample_geometry(engine, micro_batch, sample_idx, gen_cfg)
+            grid, audio_len = _sample_geometry(
+                engine,
+                micro_batch,
+                sample_idx,
+                gen_cfg,
+                allow_sample_clip_override=allow_sample_clip_override,
+            )
             seq = Magi2Sequence(gen_cfg, grid=grid, audio_len=audio_len, text=text, device=device)
 
             neg_seq = None
@@ -243,39 +282,31 @@ def _prepare_microbatch(
                 neg_text = _extract_valid_text(neg_embeds, neg_mask, sample_idx).to(device=device)
                 neg_seq = Magi2Sequence(gen_cfg, grid=grid, audio_len=audio_len, text=neg_text, device=device)
 
-            # Noise varies per rank; k_idx stays rank-invariant so every FSDP2 rank runs the same forward count.
-            sample_seed = _derive_seed(seed_base, "rollout", rank, update_index, micro_idx, sample_idx)
+            critic_seed = _derive_seed(seed_base, "critic_rollout", rank, update_index, micro_idx, sample_idx)
             step_seed = _derive_seed(seed_base, "k_idx", update_index, micro_idx, sample_idx)
-            cur_v = sample_noise(
-                (gen_cfg.video_latent_channels, *grid), seed=sample_seed, stream="video", device=device
-            )
-            cur_a = sample_noise(
-                (audio_len, gen_cfg.audio_latent_channels), seed=sample_seed, stream="audio", device=device
-            )
             k_idx = _select_backward_step(step_sampling, num_steps, step_seed)
 
-            for step_i in range(k_idx):
-                v_v, v_a = seq.forward(
-                    engine.module,
-                    cur_v,
-                    float(schedule.video_ts[step_i].item()),
-                    cur_a,
-                    float(schedule.audio_ts[step_i].item()),
-                )
-                cur_v = cur_v - v_v * schedule.video_delta[step_i]
-                cur_a = cur_a - v_a * schedule.audio_delta[step_i]
-
-            t_k_v = float(schedule.video_ts[k_idx].item())
-            t_k_a = float(schedule.audio_ts[k_idx].item())
+            cur_v, cur_a, t_k_v, t_k_a = _simulate_prefix_no_grad(
+                engine,
+                seq,
+                schedule,
+                grid=grid,
+                audio_len=audio_len,
+                gen_cfg=gen_cfg,
+                k_idx=k_idx,
+                sample_seed=critic_seed,
+                video_stream="critic_video",
+                audio_stream="critic_audio",
+                device=device,
+            )
             v_last_v, v_last_a = seq.forward(engine.module, cur_v, t_k_v, cur_a, t_k_a)
             prepared.append(
                 {
                     "seq": seq,
                     "neg_seq": neg_seq,
-                    "x_prev_v": cur_v,
-                    "x_prev_a": cur_a,
-                    "t_k_v": t_k_v,
-                    "t_k_a": t_k_a,
+                    "grid": grid,
+                    "audio_len": audio_len,
+                    "k_idx": k_idx,
                     "x0_det_v": velocity_to_x0(cur_v, v_last_v, t_k_v),
                     "x0_det_a": velocity_to_x0(cur_a, v_last_a, t_k_a),
                     "sample_idx": sample_idx,
@@ -284,8 +315,9 @@ def _prepare_microbatch(
     return prepared
 
 
-def _sample_score_pair(
-    sample: dict[str, Any],
+def _sample_score_pair_from_x0(
+    x0_v: torch.Tensor,
+    x0_a: torch.Tensor,
     *,
     score_cfg: dict[str, Any],
     seed: int,
@@ -304,11 +336,11 @@ def _sample_score_pair(
         device=device,
     )
     t_v, t_a = t_v_batch[0], t_a_batch[0]
-    x0_v = sample["x0_det_v"].detach().float()
-    x0_a = sample["x0_det_a"].detach().float()
-    eps_v = sample_noise(tuple(x0_v.shape), seed=seed, stream="score_video", device=device)
-    eps_a = sample_noise(tuple(x0_a.shape), seed=seed, stream="score_audio", device=device)
-    return t_v, t_a, eps_v, eps_a, (1.0 - t_v) * x0_v + t_v * eps_v, (1.0 - t_a) * x0_a + t_a * eps_a
+    x0_vf = x0_v.detach().float()
+    x0_af = x0_a.detach().float()
+    eps_v = sample_noise(tuple(x0_vf.shape), seed=seed, stream="score_video", device=device)
+    eps_a = sample_noise(tuple(x0_af.shape), seed=seed, stream="score_audio", device=device)
+    return t_v, t_a, eps_v, eps_a, (1.0 - t_v) * x0_vf + t_v * eps_v, (1.0 - t_a) * x0_af + t_a * eps_a
 
 
 def _record_metrics(metrics: dict[str, list[float]], raw_metrics: dict[str, Any]) -> None:
@@ -340,8 +372,12 @@ def _fake_phase(
     with engine.use_adapter("fake"):
         for sample in samples:
             seed = _derive_seed(seed_base, "fake", rank, update_index, fake_step, micro_idx, sample["sample_idx"])
-            t_v, t_a, eps_v, eps_a, x_t_v, x_t_a = _sample_score_pair(
-                sample, score_cfg=score_cfg, seed=seed, device=device
+            t_v, t_a, eps_v, eps_a, x_t_v, x_t_a = _sample_score_pair_from_x0(
+                sample["x0_det_v"],
+                sample["x0_det_a"],
+                score_cfg=score_cfg,
+                seed=seed,
+                device=device,
             )
             v_pred_v, v_pred_a = sample["seq"].forward(
                 engine.module, x_t_v, float(t_v.item()), x_t_a, float(t_a.item())
@@ -398,6 +434,8 @@ def _student_phase(
     loss_function: Callable,
     metrics: dict[str, list[float]],
     *,
+    schedule: Magi2EulerSchedule,
+    gen_cfg: Magi2GenerationConfig,
     total_samples: int,
     score_cfg: dict[str, Any],
     guidance_scale: float,
@@ -411,8 +449,39 @@ def _student_phase(
 ) -> None:
     sp_size = engine.ulysses_sequence_parallel_size
     for sample in samples:
-        seed = _derive_seed(seed_base, "student", rank, update_index, micro_idx, sample["sample_idx"])
-        t_v, t_a, _, _, x_t_v, x_t_a = _sample_score_pair(sample, score_cfg=score_cfg, seed=seed, device=device)
+        # Re-simulate a fresh student trajectory with independent noise (RFC #1256 §2.3);
+        # earlier k-1 steps stay no_grad and only the selected k-th step keeps gradients.
+        student_rollout_seed = _derive_seed(
+            seed_base, "student_rollout", rank, update_index, micro_idx, sample["sample_idx"]
+        )
+        cur_v, cur_a, t_k_v, t_k_a = _simulate_prefix_no_grad(
+            engine,
+            sample["seq"],
+            schedule,
+            grid=sample["grid"],
+            audio_len=sample["audio_len"],
+            gen_cfg=gen_cfg,
+            k_idx=sample["k_idx"],
+            sample_seed=student_rollout_seed,
+            video_stream="student_video",
+            audio_stream="student_audio",
+            device=device,
+        )
+
+        with engine.use_adapter("default"):
+            v_student_v, v_student_a = sample["seq"].forward(engine.module, cur_v, t_k_v, cur_a, t_k_a)
+            student_x0_v = velocity_to_x0(cur_v, v_student_v, t_k_v)
+            student_x0_a = velocity_to_x0(cur_a, v_student_a, t_k_a)
+
+        # Evaluate frozen teacher and fake on the SAME detached noisy inputs derived from fresh student x_g.
+        score_seed = _derive_seed(seed_base, "student_score", rank, update_index, micro_idx, sample["sample_idx"])
+        t_v, t_a, _, _, x_t_v, x_t_a = _sample_score_pair_from_x0(
+            student_x0_v,
+            student_x0_a,
+            score_cfg=score_cfg,
+            seed=score_seed,
+            device=device,
+        )
         t_v_scalar, t_a_scalar = float(t_v.item()), float(t_a.item())
 
         teacher_x0_v, teacher_x0_a = _teacher_endpoints(
@@ -424,11 +493,6 @@ def _student_phase(
             fake_x0_a = velocity_to_x0(x_t_a, v_fake_a, t_a_scalar)
 
         with engine.use_adapter("default"):
-            v_student_v, v_student_a = sample["seq"].forward(
-                engine.module, sample["x_prev_v"], sample["t_k_v"], sample["x_prev_a"], sample["t_k_a"]
-            )
-            student_x0_v = velocity_to_x0(sample["x_prev_v"], v_student_v, sample["t_k_v"])
-            student_x0_a = velocity_to_x0(sample["x_prev_a"], v_student_a, sample["t_k_a"])
             loss_data = tu.get_tensordict({})
             tu.assign_non_tensor(
                 loss_data,
@@ -492,6 +556,9 @@ def _extract_update_settings(data: TensorDict) -> dict[str, Any]:
         "step_sampling": str(_required_dmd(data, "dmd_backward_sim_step_sampling")),
         "seed_base": int(_required_dmd(data, "dmd_seed")),
         "update_index": int(_required_dmd(data, "dmd_update_index")),
+        "allow_sample_clip_override": bool(
+            tu.get_non_tensor_data(data, "dmd_allow_sample_clip_override", default=False)
+        ),
         "score_cfg": {
             "mode": score_mode,
             "teacher_steps": teacher_steps,
@@ -509,7 +576,7 @@ def run_actor_update(
     loss_function: Callable,
     forward_only: bool = False,
 ) -> dict[str, Any]:
-    """Run one MAGI-2 unprojected DMD2 actor step: student rollout -> R critic steps -> 1 student step."""
+    """Run one MAGI-2 unprojected DMD2 cycle: R critic steps -> fresh student re-sim & step."""
     if forward_only:
         raise NotImplementedError("Offline MAGI-2 DMD2 runs validation offline on exported checkpoints.")
     _assert_no_active_dropout(engine.module)
@@ -527,6 +594,11 @@ def run_actor_update(
     ensure_fake_optimizer(engine, data)
 
     cfg = _extract_update_settings(data)
+    override_cfg = getattr(engine.model_config, "override_config", None) or {}
+    allow_clip_override = cfg["allow_sample_clip_override"] or bool(
+        override_cfg.get("allow_sample_clip_override", False) if isinstance(override_cfg, dict) else False
+    )
+
     rank = engine.get_data_parallel_rank()
     gen_cfg = _resolve_gen_config(engine)
     schedule = Magi2EulerSchedule.create(
@@ -546,6 +618,7 @@ def run_actor_update(
             update_index=cfg["update_index"],
             micro_idx=micro_idx,
             device=device,
+            allow_sample_clip_override=allow_clip_override,
         )
         for micro_idx, mb in enumerate(micro_batches)
     ]
@@ -576,6 +649,8 @@ def run_actor_update(
             samples,
             loss_function,
             metrics,
+            schedule=schedule,
+            gen_cfg=gen_cfg,
             total_samples=total_samples,
             score_cfg=cfg["score_cfg"],
             guidance_scale=cfg["guidance_scale"],
@@ -587,6 +662,11 @@ def run_actor_update(
             micro_idx=micro_idx,
             device=device,
         )
+
+    enc = getattr(engine, "_magi2_text_encoder", None)
+    if enc is not None and hasattr(enc, "encode_calls"):
+        metrics["text_encoder/encode_calls"].append(float(enc.encode_calls))
+        metrics["text_encoder/encode_time_s"].append(float(enc.total_encode_seconds))
 
     metrics_out = {name: list(values) for name, values in metrics.items() if values}
     losses = [float(value) for value in metrics_out.get("dmd/loss", [0.0])]

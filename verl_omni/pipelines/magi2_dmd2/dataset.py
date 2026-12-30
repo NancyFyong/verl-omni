@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Offline MAGI-2 prompt-cache dataset backed by ``magi2_prompt_cache``."""
+"""Offline MAGI-2 prompt-cache dataset (optional) and raw-prompt re-exports."""
 
 from __future__ import annotations
 
@@ -26,16 +26,34 @@ import torch
 from omegaconf import DictConfig
 from torch.utils.data import Dataset
 
-from verl_omni.utils.dataset.magi2_prompt_cache import (
-    MAGI2_MAX_PROMPT_TOKENS,
-    MANIFEST_FILENAME,
-    PromptCacheCorruptionError,
-    PromptEmbeddingCacheReader,
-    PromptEncoderSpec,
-    build_spec_from_model_dir,
-)
+from .raw_prompt import Magi2RawPromptDataset, magi2_raw_prompt_collate_fn
 
-__all__ = ["Magi2PromptCacheDataset", "magi2_prompt_cache_collate_fn"]
+try:
+    from verl_omni.utils.dataset.magi2_prompt_cache import (
+        MAGI2_MAX_PROMPT_TOKENS,
+        MANIFEST_FILENAME,
+        PromptCacheCorruptionError,
+        PromptEmbeddingCacheReader,
+        PromptEncoderSpec,
+        build_spec_from_model_dir,
+    )
+
+    _HAS_PROMPT_CACHE = True
+except ImportError:
+    MAGI2_MAX_PROMPT_TOKENS = 16384
+    MANIFEST_FILENAME = "manifest.json"
+    PromptCacheCorruptionError = ValueError
+    PromptEmbeddingCacheReader = None  # type: ignore[assignment]
+    PromptEncoderSpec = Any  # type: ignore[assignment]
+    build_spec_from_model_dir = None  # type: ignore[assignment]
+    _HAS_PROMPT_CACHE = False
+
+__all__ = [
+    "Magi2PromptCacheDataset",
+    "Magi2RawPromptDataset",
+    "magi2_prompt_cache_collate_fn",
+    "magi2_raw_prompt_collate_fn",
+]
 
 _SIDECAR_CANDIDATES = ("samples_meta.jsonl", "metadata.jsonl")
 
@@ -44,6 +62,14 @@ def _cfg_get(config: DictConfig | Mapping[str, Any] | None, key: str, default: A
     if config is None:
         return default
     return config.get(key, default)
+
+
+def _require_prompt_cache() -> None:
+    if not _HAS_PROMPT_CACHE:
+        raise ImportError(
+            "verl_omni.utils.dataset.magi2_prompt_cache is unavailable; "
+            "use Magi2RawPromptDataset with on-demand Qwen3.5-27B encoding instead."
+        )
 
 
 def _resolve_cache_dirs(data_files: str | os.PathLike[str] | Sequence[str | os.PathLike[str]]) -> list[Path]:
@@ -64,7 +90,8 @@ def _resolve_cache_dirs(data_files: str | os.PathLike[str] | Sequence[str | os.P
     return cache_dirs
 
 
-def _read_manifest_spec(cache_dir: Path) -> PromptEncoderSpec:
+def _read_manifest_spec(cache_dir: Path) -> Any:
+    _require_prompt_cache()
     manifest_path = cache_dir / MANIFEST_FILENAME
     if not manifest_path.is_file():
         raise PromptCacheCorruptionError(f"Cache manifest not found: {manifest_path}")
@@ -99,7 +126,8 @@ def _load_sidecar_metadata(cache_dir: Path) -> dict[str, dict[str, Any]]:
 def _open_expected_spec(
     cache_dirs: list[Path],
     config: DictConfig | Mapping[str, Any] | None,
-) -> PromptEncoderSpec:
+) -> Any:
+    _require_prompt_cache()
     expected_spec = _cfg_get(config, "prompt_cache_expected_spec", None)
     if isinstance(expected_spec, PromptEncoderSpec):
         return expected_spec
@@ -123,11 +151,7 @@ def _open_expected_spec(
 
 
 class Magi2PromptCacheDataset(Dataset):
-    """Dataset wrapping :class:`PromptEmbeddingCacheReader` for offline MAGI-2 distillation.
-
-    Compatible with ``verl_omni.utils.dataset.rl_dataset.create_rl_dataset`` via
-    ``data.custom_cls.{path,name,collate_fn}`` when ``load_tokenizer=false``.
-    """
+    """Optional offline prompt-cache dataset (only active when ``magi2_prompt_cache`` is installed)."""
 
     def __init__(
         self,
@@ -138,13 +162,14 @@ class Magi2PromptCacheDataset(Dataset):
         max_samples: int = -1,
     ) -> None:
         del tokenizer, processor
+        _require_prompt_cache()
         self.config = config
         self.verify_checksum = bool(_cfg_get(config, "verify_cache_checksum", True))
         max_prompt_tokens = _cfg_get(config, "max_prompt_tokens", MAGI2_MAX_PROMPT_TOKENS)
         cache_dirs = _resolve_cache_dirs(data_files)
         self.spec = _open_expected_spec(cache_dirs, config)
 
-        self.readers: list[PromptEmbeddingCacheReader] = []
+        self.readers: list[Any] = []
         self._sidecars: list[dict[str, dict[str, Any]]] = []
         self._index: list[tuple[int, str]] = []
         for cache_dir in cache_dirs:

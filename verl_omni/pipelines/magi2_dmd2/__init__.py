@@ -13,7 +13,12 @@
 # limitations under the License.
 """MAGI-2 offline unprojected DMD2 distillation pipeline."""
 
-from .dataset import Magi2PromptCacheDataset, magi2_prompt_cache_collate_fn
+from .dataset import (
+    Magi2PromptCacheDataset,
+    Magi2RawPromptDataset,
+    magi2_prompt_cache_collate_fn,
+    magi2_raw_prompt_collate_fn,
+)
 from .diffusers_training_adapter import (
     MAGI2_DEFAULT_LORA_TARGET_MODULES,
     Magi2DMD2,
@@ -26,6 +31,13 @@ from .lora_export import (
     export_magi2_fsdp_lora_for_vllm,
     export_magi2_lora_for_vllm,
 )
+from .raw_prompt import (
+    MAGI2_QWEN_FEATURE_DIM,
+    MAGI2_QWEN_FEATURE_LAYER,
+    Magi2OnlineTextEncoder,
+    get_or_init_magi2_text_encoder,
+    resolve_batch_prompt_embeds,
+)
 from .sampler import (
     Magi2EulerSchedule,
     Magi2Scheduler,
@@ -34,23 +46,35 @@ from .sampler import (
     sample_score_timesteps,
     shifted_schedule,
 )
-from .sequence import MAGI2_SIZES_BY_RESOLUTION, Magi2GenerationConfig, Magi2Sequence, resolve_clip_geometry
+from .sequence import (
+    MAGI2_SIZES_BY_RESOLUTION,
+    Magi2GenerationConfig,
+    Magi2Sequence,
+    resolve_clip_geometry,
+)
 
 __all__ = [
     "MAGI2_DEFAULT_LORA_TARGET_MODULES",
+    "MAGI2_QWEN_FEATURE_DIM",
+    "MAGI2_QWEN_FEATURE_LAYER",
     "MAGI2_SIZES_BY_RESOLUTION",
     "MAGI2_VLLM_LORA_PREFIX",
     "Magi2DMD2",
     "Magi2EulerSchedule",
     "Magi2GenerationConfig",
+    "Magi2OnlineTextEncoder",
     "Magi2PromptCacheDataset",
+    "Magi2RawPromptDataset",
     "Magi2Scheduler",
     "Magi2Sequence",
     "apply_flow_shift",
     "convert_magi2_lora_state_dict_for_vllm",
     "export_magi2_fsdp_lora_for_vllm",
     "export_magi2_lora_for_vllm",
+    "get_or_init_magi2_text_encoder",
     "magi2_prompt_cache_collate_fn",
+    "magi2_raw_prompt_collate_fn",
+    "resolve_batch_prompt_embeds",
     "resolve_clip_geometry",
     "resolve_magi2_architecture",
     "resolve_magi2_index_path",

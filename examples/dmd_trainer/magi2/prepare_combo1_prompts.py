@@ -11,31 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Build deduplicated Combo 1 train/val prompt JSONLs for MAGI-2 DMD2 distillation.
+"""Build deduplicated Stage 2 raw-prompt splits for MAGI-2 distillation (DMD2 & AnyFlow 2.0).
 
-Combo 1 merges open T2AV / audio-video prompt corpora into a prompt-only distillation
-pool with deterministic SHA-256 text deduplication and zero train/eval overlap:
-
-- Train pool (default 40k total):
-  * ``zjwfufu/SMD-H3-T2VA-100K`` (28k)
-  * ``JavisVerse/TAVGBench_clean`` or local ``OmniNFT VGGSound 20K`` (12k)
-  * optional ``wxli318/Omni-R2V`` (0 by default; pass ``--omni-r2v-count 6000``)
-- Fixed-seed validation pool (default 96 total, evenly covering 540p 4s/6s & 720p 8s/10s):
-  * ``NJU-LINK/T2AV-Compass`` (48)
-  * ``JavisVerse/JavisBench`` (48, e.g. ``JavisBench-mini``)
-  * optional ``dorni/Verse-Bench`` (0 by default; pass ``--verse-bench-count 32``)
-
-Every source can be loaded from Hugging Face Hub or from local ``.jsonl`` / ``.json`` /
-``.parquet`` files via ``--source-override name=/path/to/file`` for air-gapped clusters.
+Supports local ``.parquet``, ``.jsonl``, ``.json``, ``.csv``, and ``.txt`` sources with
+Unicode NFC + whitespace SHA-256 deduplication and zero train/val leakage.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import random
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -46,6 +36,7 @@ from verl_omni.pipelines.magi2_dmd2.sequence import MAGI2_SIZES_BY_RESOLUTION
 
 _PROMPT_KEYS: tuple[str, ...] = (
     "prompt",
+    "prompt_av",
     "caption",
     "text",
     "video_caption",
@@ -57,10 +48,7 @@ _PROMPT_KEYS: tuple[str, ...] = (
 _WHITESPACE_RE = re.compile(r"\s+")
 
 DEFAULT_TRAIN_BUCKETS: tuple[tuple[str, str, float, float], ...] = (
-    ("540p", "16:9", 4.0, 0.50),
-    ("540p", "16:9", 6.0, 0.30),
-    ("540p", "9:16", 4.0, 0.10),
-    ("540p", "1:1", 4.0, 0.10),
+    ("540p", "16:9", 4.0, 1.0),
 )
 DEFAULT_VAL_BUCKETS: tuple[tuple[str, str, float], ...] = (
     ("540p", "16:9", 4.0),
@@ -83,12 +71,12 @@ class SourceSpec:
 
 
 def normalize_prompt_text(text: str) -> str:
-    """Collapse whitespace and trim a prompt string without altering semantics."""
-    return _WHITESPACE_RE.sub(" ", text.strip())
+    """Apply Unicode NFC normalization, trim, and collapse whitespace."""
+    return _WHITESPACE_RE.sub(" ", unicodedata.normalize("NFC", text).strip())
 
 
 def prompt_sha256(text: str) -> str:
-    """Return a canonical SHA-256 hex digest for case- and whitespace-normalized text."""
+    """Return a canonical SHA-256 hex digest for NFC/case/whitespace-normalized text."""
     return hashlib.sha256(normalize_prompt_text(text).lower().encode("utf-8")).hexdigest()
 
 
@@ -104,7 +92,6 @@ def extract_prompt_text(row: dict[str, Any], preferred_field: str | None = None)
             if cleaned:
                 return cleaned
         elif isinstance(value, list) and value and isinstance(value[0], dict):
-            # Chat-style prompt list [{"role": "user", "content": "..."}]
             for msg in value:
                 if isinstance(msg, dict) and isinstance(msg.get("content"), str):
                     cleaned = normalize_prompt_text(msg["content"])
@@ -133,6 +120,17 @@ def _iter_local_rows(path: Path) -> Iterable[dict[str, Any]]:
 
         table = pq.read_table(path)
         yield from table.to_pylist()
+        return
+    if suffix == ".csv":
+        with path.open(encoding="utf-8", newline="") as handle:
+            yield from csv.DictReader(handle)
+        return
+    if suffix == ".txt":
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped:
+                    yield {"prompt": stripped}
         return
     raise ValueError(f"Unsupported local prompt file format {path.suffix!r} for {path}.")
 
@@ -216,11 +214,7 @@ def build_combo1_splits(
     min_chars: int = 8,
     max_chars: int = 2000,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    """Build deduplicated Combo 1 validation and training records with zero train/val leakage.
-
-    Validation prompts are reserved FIRST so their SHA-256 hashes are strictly excluded
-    from the training pool.
-    """
+    """Build deduplicated validation and training raw-prompt records with zero train/val leakage."""
     overrides = local_overrides or {}
     rng = random.Random(seed)
     seen_hashes: set[str] = set()
@@ -322,25 +316,29 @@ def _write_jsonl(path: Path, rows: Sequence[dict[str, Any]]) -> None:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _write_parquet(path: Path, rows: Sequence[dict[str, Any]]) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(list(rows)), path)
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build Combo 1 prompt JSONLs for MAGI-2 DMD2 distillation.")
-    parser.add_argument("--output-dir", type=Path, required=True, help="Directory for train/val JSONL outputs.")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic sampling and bucket-assignment seed.")
-    parser.add_argument("--smd-count", type=int, default=28_000, help="Target prompts from SMD-H3-T2VA-100K.")
-    parser.add_argument(
-        "--tavg-count", type=int, default=12_000, help="Target prompts from TAVGBench_clean / VGGSound."
-    )
+    parser = argparse.ArgumentParser(description="Build Stage 2 raw-prompt splits for MAGI-2 distillation.")
+    parser.add_argument("--output-dir", type=Path, required=True, help="Directory for train/val outputs.")
+    parser.add_argument("--seed", type=int, default=42, help="Deterministic sampling seed.")
+    parser.add_argument("--smd-count", type=int, default=16_800, help="Target prompts from SMD-H3-T2VA-100K.")
+    parser.add_argument("--tavg-count", type=int, default=7_200, help="Target prompts from TAVGBench_clean / VGGSound.")
     parser.add_argument("--omni-r2v-count", type=int, default=0, help="Optional prompts from wxli318/Omni-R2V.")
-    parser.add_argument("--compass-count", type=int, default=48, help="Validation prompts from T2AV-Compass.")
-    parser.add_argument("--javisbench-count", type=int, default=48, help="Validation prompts from JavisBench.")
-    parser.add_argument(
-        "--verse-bench-count", type=int, default=0, help="Optional validation prompts from Verse-Bench."
-    )
+    parser.add_argument("--compass-count", type=int, default=64, help="Validation prompts from T2AV-Compass.")
+    parser.add_argument("--javisbench-count", type=int, default=64, help="Validation prompts from JavisBench.")
+    parser.add_argument("--verse-bench-count", type=int, default=0, help="Optional validation prompts from Verse-Bench.")
     parser.add_argument(
         "--source-override",
         action="append",
         default=[],
-        help="Map source name to a local .jsonl/.json/.parquet file (NAME=PATH). Repeatable.",
+        help="Map source name to a local .jsonl/.json/.parquet/.csv/.txt file (NAME=PATH). Repeatable.",
     )
     return parser.parse_args(argv)
 
@@ -367,6 +365,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     out_dir = args.output_dir.expanduser().resolve()
     _write_jsonl(out_dir / "train_prompts.jsonl", train_rows)
     _write_jsonl(out_dir / "val_prompts.jsonl", val_rows)
+    _write_parquet(out_dir / "train_prompts.parquet", train_rows)
+    _write_parquet(out_dir / "val_prompts.parquet", val_rows)
     (out_dir / "combo1_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2, sort_keys=True))
     return summary
