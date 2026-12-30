@@ -601,6 +601,9 @@ def run_actor_update(
         steps=cfg["sim_steps"], video_shift=cfg["video_shift"], audio_shift=cfg["audio_shift"], device=device
     )
 
+    import time as _time
+
+    _t_prep0 = _time.perf_counter()
     prepared_per_mb = [
         _prepare_microbatch(
             engine,
@@ -618,10 +621,17 @@ def run_actor_update(
         )
         for micro_idx, mb in enumerate(micro_batches)
     ]
+    if rank == 0:
+        print(
+            f"[DMD2] update={cfg['update_index']} prepare_mb done in {_time.perf_counter() - _t_prep0:.1f}s "
+            f"hbm_alloc={torch.cuda.memory_allocated(device)/1024**3:.1f}GiB peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
+            flush=True,
+        )
     total_samples = sum(len(samples) for samples in prepared_per_mb)
     metrics: dict[str, list[float]] = defaultdict(list)
 
     for fake_step in range(cfg["fake_update_ratio"]):
+        _t_f0 = _time.perf_counter()
         for micro_idx, samples in enumerate(prepared_per_mb):
             _fake_phase(
                 engine,
@@ -637,8 +647,17 @@ def run_actor_update(
                 micro_idx=micro_idx,
                 device=device,
             )
-        metrics["fake_score/grad_norm"].append(float(engine.aux_optimizer_step("fake", cfg["clip_grad"])))
+        fake_gn = float(engine.aux_optimizer_step("fake", cfg["clip_grad"]))
+        metrics["fake_score/grad_norm"].append(fake_gn)
+        if rank == 0:
+            print(
+                f"[DMD2] update={cfg['update_index']} fake_step={fake_step+1}/{cfg['fake_update_ratio']} "
+                f"in {_time.perf_counter() - _t_f0:.1f}s fake_gn={fake_gn:.4f} "
+                f"peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
+                flush=True,
+            )
 
+    _t_s0 = _time.perf_counter()
     for micro_idx, samples in enumerate(prepared_per_mb):
         _student_phase(
             engine,
@@ -657,6 +676,12 @@ def run_actor_update(
             update_index=cfg["update_index"],
             micro_idx=micro_idx,
             device=device,
+        )
+    if rank == 0:
+        print(
+            f"[DMD2] update={cfg['update_index']} student_phase done in {_time.perf_counter() - _t_s0:.1f}s "
+            f"peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
+            flush=True,
         )
 
     enc = getattr(engine, "_magi2_text_encoder", None)

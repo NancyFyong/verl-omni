@@ -419,8 +419,14 @@ class Magi2ForTraining(NonDiffusersModelBase):
         streams = torch.cat((time, hidden[:, time.size(-1) :]), dim=-1).unflatten(-1, (self.streams, -1))
         del hidden
         # A layer checkpoint still saves all four residual streams (over 2 GiB
-        # at 540p). Keep only those inputs on the host while the next layers run.
-        offload = self.gradient_checkpointing and torch.is_grad_enabled()
+        # at 540p). Allow opting out on high-HBM/smaller-RAM nodes (e.g. GB300) via env var.
+        import os
+
+        offload = (
+            self.gradient_checkpointing
+            and torch.is_grad_enabled()
+            and os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU", "1") != "0"
+        )
         with torch.autograd.graph.save_on_cpu() if offload else nullcontext():
             for layer in self.block.layers:
                 streams = self._checkpointed_call(layer, streams, order, trig)
