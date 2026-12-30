@@ -419,17 +419,18 @@ class Magi2ForTraining(NonDiffusersModelBase):
         streams = torch.cat((time, hidden[:, time.size(-1) :]), dim=-1).unflatten(-1, (self.streams, -1))
         del hidden
         # A layer checkpoint still saves all four residual streams (over 2 GiB
-        # at 540p). Allow opting out on high-HBM/smaller-RAM nodes (e.g. GB300) via env var.
+        # at 540p). Support full (1), strided (e.g. 2 = 50% GPU / 50% CPU on GB300), or none (0).
         import os
 
-        offload = (
-            self.gradient_checkpointing
-            and torch.is_grad_enabled()
-            and os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU", "1") != "0"
-        )
-        with torch.autograd.graph.save_on_cpu() if offload else nullcontext():
-            for layer in self.block.layers:
+        offload_stride = int(os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE", "1"))
+        if os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU", "1") == "0" and "MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE" not in os.environ:
+            offload_stride = 0
+        can_offload = self.gradient_checkpointing and torch.is_grad_enabled() and offload_stride > 0
+        for layer_idx, layer in enumerate(self.block.layers):
+            ctx = torch.autograd.graph.save_on_cpu() if (can_offload and layer_idx % offload_stride == 0) else nullcontext()
+            with ctx:
                 streams = self._checkpointed_call(layer, streams, order, trig)
+        with torch.autograd.graph.save_on_cpu() if can_offload else nullcontext():
             if readout_queries is None:
                 output = self._checkpointed_call(self.post_adapter, streams, order)
             else:
