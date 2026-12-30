@@ -281,7 +281,7 @@ def _validate_offline_distillation(config, enabled: bool, method: str) -> None:
     dmd = omega_conf_to_dataclass(config.dmd, DiffusionDMDConfig)
     adapters = set(model.get("policy_state_adapters", ()))
     required_adapters = {"fake"}
-    if dmd.ema_decay > 0 or dmd.export_role == "student_ema":
+    if method == "anyflow2" or dmd.ema_decay > 0 or dmd.export_role == "student_ema":
         required_adapters.add("ema")
     if not required_adapters <= adapters:
         raise ValueError(
@@ -307,20 +307,22 @@ def _validate_local_distillation(config, enabled: bool, trainer_type: str, loss_
         raise ValueError(f"loss_mode={loss_mode} requires algorithm.trainer_type=distillation.")
     actor = config.actor_rollout_ref.actor
     method = config.algorithm.get("distillation_method", "tdm")
-    if method not in {"tdm", "pdmd", "dmd2"} or loss_mode != method:
+    if method not in {"tdm", "pdmd", "dmd2", "anyflow2"} or loss_mode != method:
         raise ValueError(f"algorithm.trainer_type=distillation requires loss_mode={method}, got {loss_mode!r}.")
     sample_source = config.algorithm.get("sample_source", "online")
     if sample_source == "offline":
-        if method != "dmd2":
-            raise ValueError(f"Offline actor-only distillation supports distillation_method='dmd2', got {method!r}.")
+        if method not in {"dmd2", "anyflow2"}:
+            raise ValueError(
+                f"Offline actor-only distillation supports distillation_method in ('dmd2', 'anyflow2'), got {method!r}."
+            )
         _validate_offline_distillation(config, enabled, method)
         return
     if sample_source != "online":
         raise ValueError(f"Invalid algorithm.sample_source={sample_source!r}; expected 'online' or 'offline'.")
-    if method == "dmd2":
+    if method in {"dmd2", "anyflow2"}:
         raise NotImplementedError(
-            "Online trajectory-replay DMD2 is not wired in V1 yet; use algorithm.sample_source=offline "
-            "for actor-only DMD2 distillation."
+            f"Online trajectory-replay {method.upper()} is not wired in V1 yet; use algorithm.sample_source=offline "
+            f"for actor-only {method.upper()} distillation."
         )
     _validate_trajectory_distillation(config, enabled, method)
     if method == "pdmd":
@@ -346,7 +348,7 @@ def validate_distillation_config(config) -> None:
     trainer_type = config.algorithm.get("trainer_type", "policy_gradient")
     loss_mode = actor.diffusion_loss.get("loss_mode", "flow_grpo")
     enabled = is_distillation_enabled(config.get("distillation"))
-    if trainer_type == "distillation" or loss_mode in {"tdm", "pdmd", "dmd2"}:
+    if trainer_type == "distillation" or loss_mode in {"tdm", "pdmd", "dmd2", "anyflow2"}:
         _validate_local_distillation(config, enabled, trainer_type, loss_mode)
         return
     distill_active = loss_mode in ("distill_kl", "distill_fm_mse") or actor.use_distill_loss

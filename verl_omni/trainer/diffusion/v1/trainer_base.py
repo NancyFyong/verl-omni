@@ -399,6 +399,26 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             }
         )
 
+    def _set_anyflow2_update_metadata(self, data) -> None:
+        dmd = self.dmd_config
+        actor = self.config.actor_rollout_ref.actor
+        fake_optim = dmd.fake_score_optim
+        override = self.config.actor_rollout_ref.model.get("override_config") or {}
+        data.meta_info.update(
+            {
+                "anyflow_fake_score_lr": float(fake_optim.lr),
+                "anyflow_fake_score_betas": tuple(float(b) for b in fake_optim.betas),
+                "anyflow_fake_score_weight_decay": float(fake_optim.weight_decay),
+                "anyflow_max_grad_norm": float(dmd.max_grad_norm),
+                "anyflow_ema_power": float(override.get("anyflow_ema_power", 0.1)),
+                "anyflow_dtr_warmup_iters": int(override.get("anyflow_dtr_warmup_iters", 200)),
+                "anyflow_dm_weight": float(override.get("anyflow_dm_weight", 2.0)),
+                "anyflow_grid_restricted": bool(override.get("anyflow_grid_restricted", False)),
+                "anyflow_seed": int(actor.data_loader_seed),
+                "anyflow_update_index": int(self.global_steps),
+            }
+        )
+
     def _train_distillation_batch(
         self,
         metrics: dict,
@@ -423,6 +443,8 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             )
         elif method == "dmd2":
             self._set_dmd_update_metadata(data)
+        elif method == "anyflow2":
+            self._set_anyflow2_update_metadata(data)
         else:
             raise ValueError(f"Unknown distillation_method={method!r}. Expected 'tdm', 'pdmd', or 'dmd2'.")
         with marked_timer("update_actor", timing_raw, color="red"):
@@ -553,7 +575,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         method = config.algorithm.distillation_method
         if method == "tdm":
             self._configure_tdm_trainer(config)
-        elif method == "dmd2":
+        elif method in {"dmd2", "anyflow2"}:
             self._configure_dmd_trainer(config)
         self._configure_reward_workers(config)
         self._validate_distillation_batch_geometry(config)

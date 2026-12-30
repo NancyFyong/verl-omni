@@ -29,26 +29,49 @@ class _FlashWithSinks(torch.autograd.Function):
             vllm_flash_attn_varlen_with_lse,
         )
 
-        # Match MAGI-2's deterministic rollout, including the fallback on devices without FA2.
-        try:
-            version = resolve_vllm_flash_attn_version(2)
-        except RuntimeError:
-            version = resolve_vllm_flash_attn_version()
+        # Match MAGI-2's deterministic rollout, including fallback when FA2 is unavailable or PTX-incompatible.
         length = q.size(0)
         bounds = torch.arange(0, 2 * length, length, dtype=torch.int32, device=q.device)
-        out, lse = vllm_flash_attn_varlen_with_lse(
-            q,
-            k,
-            v,
-            cu_seqlens_q=bounds,
-            cu_seqlens_k=bounds,
-            max_seqlen_q=length,
-            max_seqlen_k=length,
-            softmax_scale=q.size(-1) ** -0.5,
-            deterministic=True,
-            fa_version=version,
-            num_splits=1 if version == 3 else 0,
-        )
+        version = getattr(_FlashWithSinks, "_cached_fa_version", None)
+        if version is None:
+            try:
+                version = resolve_vllm_flash_attn_version(2)
+            except RuntimeError:
+                version = resolve_vllm_flash_attn_version()
+        try:
+            out, lse = vllm_flash_attn_varlen_with_lse(
+                q,
+                k,
+                v,
+                cu_seqlens_q=bounds,
+                cu_seqlens_k=bounds,
+                max_seqlen_q=length,
+                max_seqlen_k=length,
+                softmax_scale=q.size(-1) ** -0.5,
+                deterministic=True,
+                fa_version=version,
+                num_splits=1 if version == 3 else 0,
+            )
+            _FlashWithSinks._cached_fa_version = version
+        except RuntimeError as exc:
+            if version == 2 and "PTX" in str(exc):
+                version = resolve_vllm_flash_attn_version()
+                out, lse = vllm_flash_attn_varlen_with_lse(
+                    q,
+                    k,
+                    v,
+                    cu_seqlens_q=bounds,
+                    cu_seqlens_k=bounds,
+                    max_seqlen_q=length,
+                    max_seqlen_k=length,
+                    softmax_scale=q.size(-1) ** -0.5,
+                    deterministic=True,
+                    fa_version=version,
+                    num_splits=1 if version == 3 else 0,
+                )
+                _FlashWithSinks._cached_fa_version = version
+            else:
+                raise
         result = (out.float() * (lse.T - sinks).sigmoid().unsqueeze(-1)).to(q.dtype)
         # The zero-valued sink contributes to the softmax denominator and the
         # saved output. Scaling the incoming gradient alone would miss dLSE/dQ,K.

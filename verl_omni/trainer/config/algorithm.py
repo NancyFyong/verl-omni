@@ -55,7 +55,7 @@ class DiffusionAlgoConfig(BaseConfig):
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
     def _validate_distillation_fields(self) -> None:
-        valid_distillation_methods = {"tdm", "pdmd", "dmd2"}
+        valid_distillation_methods = {"tdm", "pdmd", "dmd2", "anyflow2"}
         if self.distillation_method not in valid_distillation_methods:
             raise ValueError(
                 f"Invalid distillation_method: {self.distillation_method}. "

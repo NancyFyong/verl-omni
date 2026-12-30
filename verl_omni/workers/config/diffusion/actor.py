@@ -87,6 +87,7 @@ class DiffusionLossConfig(BaseConfig):
             "diffusion_art",
             "dpo",
             "dmd2",
+            "anyflow2",
             "tdm",
             "pdmd",
             "dance_grpo",
@@ -119,7 +120,7 @@ class DiffusionLossConfig(BaseConfig):
             raise ValueError(f"awm_kl_coef must be non-negative, got {self.awm_kl_coef}.")
         if self.loss_mode == "pdmd":
             self._validate_pdmd()
-        elif self.loss_mode == "dmd2":
+        elif self.loss_mode in {"dmd2", "anyflow2"}:
             self.validate_dmd2_weights(self.video_weight, self.audio_weight)
         self._validate_art()
 

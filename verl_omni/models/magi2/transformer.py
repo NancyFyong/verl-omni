@@ -297,19 +297,63 @@ class _OutputAdapter(nn.Module):
         self.final_linear_video = _linear(width, cfg.video_channels, dtype=torch.float32)
         self.final_linear_audio = _linear(width, cfg.audio_channels, dtype=torch.float32)
         self.channels = max(cfg.video_channels, cfg.audio_channels)
+        self.video_channels = cfg.video_channels
+        self.audio_channels = cfg.audio_channels
+        self.anyflow_readouts: nn.ModuleDict | None = None
 
-    def forward(self, streams: torch.Tensor, order: _ModalityOrder) -> torch.Tensor:
+    def attach_anyflow_readouts(self, spec, adapter_names: tuple[str, ...] = ("default", "fake", "ema")) -> None:
+        from verl_omni.pipelines.magi2_anyflow2.readout import Magi2Readout
+
+        self.anyflow_readouts = nn.ModuleDict(
+            {
+                name: nn.ModuleDict(
+                    {
+                        "video": Magi2Readout(spec, self.video_channels),
+                        "audio": Magi2Readout(spec, self.audio_channels),
+                    }
+                )
+                for name in adapter_names
+            }
+        )
+
+    def forward(
+        self,
+        streams: torch.Tensor,
+        order: _ModalityOrder,
+        readout_queries: torch.Tensor | None = None,
+        readout_adapter: str | None = None,
+    ) -> torch.Tensor:
         v, a, t = streams.flatten(1).split(order.counts)
-        v = self.final_linear_video(_rms_fp32(v))
-        a = self.final_linear_audio(_rms_fp32(a))
+        v_norm, a_norm = _rms_fp32(v), _rms_fp32(a)
+        if readout_queries is None:
+            v_out = self.final_linear_video(v_norm)
+            a_out = self.final_linear_audio(a_norm)
+            ordered = torch.cat(
+                (
+                    F.pad(v_out, (0, self.channels - v_out.size(-1))),
+                    F.pad(a_out, (0, self.channels - a_out.size(-1))),
+                    v_out.new_zeros(t.size(0), self.channels),
+                )
+            )
+            return ordered[order.restore]
+
+        num_queries = int(readout_queries.size(0))
+        if readout_adapter is None or self.anyflow_readouts is None:
+            v_q = self.final_linear_video(v_norm).unsqueeze(0).expand(num_queries, -1, -1)
+            a_q = self.final_linear_audio(a_norm).unsqueeze(0).expand(num_queries, -1, -1)
+        else:
+            heads = self.anyflow_readouts[readout_adapter]
+            v_q = heads["video"](v_norm, self.final_linear_video.weight, readout_queries)
+            a_q = heads["audio"](a_norm, self.final_linear_audio.weight, readout_queries)
         ordered = torch.cat(
             (
-                F.pad(v, (0, self.channels - v.size(-1))),
-                F.pad(a, (0, self.channels - a.size(-1))),
-                v.new_zeros(t.size(0), self.channels),
-            )
+                F.pad(v_q, (0, self.channels - v_q.size(-1))),
+                F.pad(a_q, (0, self.channels - a_q.size(-1))),
+                v_q.new_zeros(num_queries, t.size(0), self.channels),
+            ),
+            dim=1,
         )
-        return ordered[order.restore]
+        return ordered[:, order.restore, :]
 
 
 class Magi2ForTraining(NonDiffusersModelBase):
@@ -334,6 +378,10 @@ class Magi2ForTraining(NonDiffusersModelBase):
         """Require the engine's indexed, rank-local loading path for the actor."""
         raise NotImplementedError("Use the MAGI-2 FSDP2 load plan to load the actor checkpoint.")
 
+    def attach_anyflow_readouts(self, spec, adapter_names: tuple[str, ...] = ("default", "fake", "ema")) -> None:
+        """Attach opt-in AnyFlow 2.0 continuous dual readouts at post_adapter before sharding."""
+        self.post_adapter.attach_anyflow_readouts(spec, adapter_names=adapter_names)
+
     def reset_buffers(self) -> None:
         """Restore nonpersistent RoPE frequencies after materializing the actor with to_empty."""
         bands = self.pre_adapter.rope.bands
@@ -347,6 +395,9 @@ class Magi2ForTraining(NonDiffusersModelBase):
         modality: torch.Tensor,
         time_features: torch.Tensor,
         valid: int,
+        *,
+        readout_queries: torch.Tensor | None = None,
+        readout_adapter: str | None = None,
     ) -> torch.Tensor:
         """Return FP32 per-token velocities in input order with zeros on text and padded rows.
 
@@ -373,5 +424,8 @@ class Magi2ForTraining(NonDiffusersModelBase):
         with torch.autograd.graph.save_on_cpu() if offload else nullcontext():
             for layer in self.block.layers:
                 streams = self._checkpointed_call(layer, streams, order, trig)
-            output = self._checkpointed_call(self.post_adapter, streams, order)
+            if readout_queries is None:
+                output = self._checkpointed_call(self.post_adapter, streams, order)
+            else:
+                output = self._checkpointed_call(self.post_adapter, streams, order, readout_queries, readout_adapter)
         return F.pad(output, (0, 0, 0, x.shape[0] - valid))

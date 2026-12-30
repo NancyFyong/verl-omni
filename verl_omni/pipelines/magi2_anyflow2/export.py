@@ -11,16 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU reference export of the two absolute FP32 output projections for each MAGI-2 interval."""
+"""CPU reference & deployable vLLM-Omni export for MAGI-2 AnyFlow 2.0 EMA + 4-interval readouts."""
 
+from __future__ import annotations
+
+import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import Tensor
+
+from verl_omni.pipelines.magi2_dmd2.lora_export import export_magi2_fsdp_lora_for_vllm
 
 from .readout import RAW_GRID, SHIFTS, Magi2Readout, ReadoutSpec
 
@@ -104,3 +110,83 @@ def load_readouts(
             raise ValueError(f"{name} does not match one application of the saved factors in interval order.")
         projections.append(folded)
     return projections[0], projections[1]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def export_magi2_anyflow2_for_vllm(
+    input_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    base_weights: tuple[Tensor, Tensor],
+    spec: ReadoutSpec,
+    base_id: str,
+    revision: str,
+    adapter_name: str = "ema",
+    dtype: torch.dtype | None = None,
+) -> dict[str, Any]:
+    """Export backbone EMA LoRA + unfused & 4-interval folded FP32 AnyFlow readouts + manifest."""
+    in_path = Path(input_dir).expanduser().resolve()
+    out_path = Path(output_dir).expanduser().resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    lora_summary = export_magi2_fsdp_lora_for_vllm(
+        in_path,
+        out_path,
+        adapter_name=adapter_name,
+        base_model_name_or_path=base_id,
+        dtype=dtype,
+    )
+
+    state_files = sorted(in_path.glob("anyflow_state_world_size_*_rank_0.pt"))
+    if not state_files:
+        raise FileNotFoundError(f"No AnyFlow rank-0 sidecar found under {in_path}.")
+    envelope = torch.load(state_files[0], map_location="cpu", weights_only=False)
+    readouts = envelope["payload"]["readouts"]
+
+    heads: list[Magi2Readout] = []
+    for mod_name, channels in (("video", 48), ("audio", 64)):
+        head = Magi2Readout(spec, channels)
+        with torch.no_grad():
+            head.a.copy_(readouts[f"{adapter_name}.{mod_name}.a"].float())
+            head.b.copy_(readouts[f"{adapter_name}.{mod_name}.b"].float())
+        heads.append(head)
+
+    readouts_path = out_path / "anyflow_readouts.safetensors"
+    save_readouts(
+        readouts_path,
+        (base_weights[0].detach().cpu().float(), base_weights[1].detach().cpu().float()),
+        (heads[0], heads[1]),
+        base_id=base_id,
+        revision=revision,
+    )
+    # Round-trip verify folded projections before publishing manifest.
+    load_readouts(
+        readouts_path,
+        (base_weights[0].detach().cpu().float(), base_weights[1].detach().cpu().float()),
+        spec,
+        base_id=base_id,
+        revision=revision,
+    )
+
+    manifest = {
+        "format": "magi2-anyflow2-vllm-bundle-v1",
+        "adapter_name": adapter_name,
+        "base_id": base_id,
+        "revision": revision,
+        "grid": list(RAW_GRID),
+        "shifts": list(SHIFTS),
+        "spec": asdict(spec),
+        "lora_tensors": lora_summary["adapter_tensors"],
+        "adapter_model_sha256": _sha256_file(out_path / "adapter_model.safetensors"),
+        "anyflow_readouts_sha256": _sha256_file(readouts_path),
+    }
+    manifest_path = out_path / "anyflow_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return {**lora_summary, "readouts_path": str(readouts_path), "manifest_path": str(manifest_path), **manifest}

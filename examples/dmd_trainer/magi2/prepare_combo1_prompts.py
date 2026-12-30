@@ -47,9 +47,7 @@ _PROMPT_KEYS: tuple[str, ...] = (
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 
-DEFAULT_TRAIN_BUCKETS: tuple[tuple[str, str, float, float], ...] = (
-    ("540p", "16:9", 4.0, 1.0),
-)
+DEFAULT_TRAIN_BUCKETS: tuple[tuple[str, str, float, float], ...] = (("540p", "16:9", 4.0, 1.0),)
 DEFAULT_VAL_BUCKETS: tuple[tuple[str, str, float], ...] = (
     ("540p", "16:9", 4.0),
     ("540p", "16:9", 6.0),
@@ -333,7 +331,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--omni-r2v-count", type=int, default=0, help="Optional prompts from wxli318/Omni-R2V.")
     parser.add_argument("--compass-count", type=int, default=64, help="Validation prompts from T2AV-Compass.")
     parser.add_argument("--javisbench-count", type=int, default=64, help="Validation prompts from JavisBench.")
-    parser.add_argument("--verse-bench-count", type=int, default=0, help="Optional validation prompts from Verse-Bench.")
+    parser.add_argument(
+        "--verse-bench-count", type=int, default=0, help="Optional validation prompts from Verse-Bench."
+    )
     parser.add_argument(
         "--source-override",
         action="append",

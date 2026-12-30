@@ -150,6 +150,16 @@ class DiffusionModelBase(ABC):
         return None
 
     @classmethod
+    def save_extra_state(cls, engine: Any, local_path: str, global_step: int) -> None:
+        """Optional pipeline-owned checkpoint sidecar save hook. Default is a no-op."""
+        return None
+
+    @classmethod
+    def load_extra_state(cls, engine: Any, local_path: str) -> None:
+        """Optional pipeline-owned checkpoint sidecar load hook. Default is a no-op."""
+        return None
+
+    @classmethod
     def validate_engine_config(cls, engine_config) -> None:
         """Validate adapter requirements before engine initialization."""
         return

@@ -3345,6 +3345,26 @@ class DMDLoss(DiffusionLossFn):
         return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=True)
 
 
+@register_diffusion_loss("anyflow2")
+class AnyFlow2Loss(DiffusionLossFn):
+    """Registered loss entry for MAGI-2 AnyFlow 2.0 Distributional Trajectory Regression."""
+
+    @classmethod
+    def compute_loss(
+        cls, *, loss: torch.Tensor, metrics: dict[str, Any] | None = None
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        out_metrics = dict(metrics or {})
+        out_metrics.setdefault("anyflow/loss", loss.detach())
+        return loss, out_metrics
+
+    def __call__(self, *, config: DiffusionActorConfig, model_output: dict[str, Any], data: TensorDict):
+        del config, data
+        if "loss" not in model_output:
+            raise KeyError("Diffusion loss `anyflow2` expects 'loss' in model_output.")
+        loss, metrics = self.compute_loss(loss=model_output["loss"], metrics=model_output.get("metrics"))
+        return DiffusionLossResult(loss=loss, metrics=metrics, add_loss_metric=True)
+
+
 @register_diffusion_loss("pdmd")
 class PDMDLoss(DiffusionLossFn):
     """Score each modality in its own endpoint space before combining losses."""

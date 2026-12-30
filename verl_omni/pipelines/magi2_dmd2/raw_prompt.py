@@ -19,7 +19,7 @@ import csv
 import json
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +73,9 @@ def _expand_input_paths(data_files: str | os.PathLike[str] | Sequence[str | os.P
         path = Path(os.path.expanduser(str(raw)))
         if path.is_dir():
             candidates = sorted(
-                p for p in path.iterdir() if p.is_file() and p.suffix.lower() in {".parquet", ".jsonl", ".json", ".csv", ".txt"}
+                p
+                for p in path.iterdir()
+                if p.is_file() and p.suffix.lower() in {".parquet", ".jsonl", ".json", ".csv", ".txt"}
             )
             if not candidates:
                 raise ValueError(f"No supported prompt files (.parquet/.jsonl/.json/.csv/.txt) found in {path}.")
@@ -174,7 +176,11 @@ class Magi2RawPromptDataset(Dataset):
                     "source": str(row.get("source", "") or ""),
                 }
                 if self.emit_sample_clip_geometry:
-                    for src_key, dst_key in (("width", "clip_width"), ("height", "clip_height"), ("seconds", "clip_seconds")):
+                    for src_key, dst_key in (
+                        ("width", "clip_width"),
+                        ("height", "clip_height"),
+                        ("seconds", "clip_seconds"),
+                    ):
                         if row.get(src_key) is not None and str(row.get(src_key)).strip() != "":
                             entry[dst_key] = row[src_key]
                 records.append(entry)
@@ -200,7 +206,11 @@ class Magi2RawPromptDataset(Dataset):
             "source": rec["source"],
         }
         if self.emit_sample_clip_geometry:
-            for key, dtype in (("clip_width", torch.int64), ("clip_height", torch.int64), ("clip_seconds", torch.float32)):
+            for key, dtype in (
+                ("clip_width", torch.int64),
+                ("clip_height", torch.int64),
+                ("clip_seconds", torch.float32),
+            ):
                 if key in rec:
                     val = float(rec[key]) if dtype == torch.float32 else int(rec[key])
                     item[key] = torch.tensor(val, dtype=dtype)
@@ -272,9 +282,7 @@ class Magi2OnlineTextEncoder:
         from vllm_omni.diffusion.models.magi2.text_encoder import FEATURE_LAYER, Magi2TextEncoder
 
         if FEATURE_LAYER != MAGI2_QWEN_FEATURE_LAYER:
-            raise RuntimeError(
-                f"Expected native MAGI-2 FEATURE_LAYER={MAGI2_QWEN_FEATURE_LAYER}, got {FEATURE_LAYER}."
-            )
+            raise RuntimeError(f"Expected native MAGI-2 FEATURE_LAYER={MAGI2_QWEN_FEATURE_LAYER}, got {FEATURE_LAYER}.")
         native = Magi2TextEncoder(str(model_path), dtype=dtype, local_files_only=local_files_only)
         native.eval().requires_grad_(False)
         native.to(device=device)
@@ -313,7 +321,9 @@ class Magi2OnlineTextEncoder:
                 if mask_t.ndim == 1:
                     mask_t = mask_t.unsqueeze(0)
                 if mask_t.shape != (1, feat.shape[1]) or not mask_t.any():
-                    raise ValueError(f"Invalid prompt mask shape {tuple(mask_t.shape)} for features {tuple(feat.shape)}.")
+                    raise ValueError(
+                        f"Invalid prompt mask shape {tuple(mask_t.shape)} for features {tuple(feat.shape)}."
+                    )
         self.encode_calls += 1
         self.total_encode_seconds += time.perf_counter() - t0
         return feat, mask_t
@@ -324,9 +334,7 @@ class Magi2OnlineTextEncoder:
         self.unique_prompts_encoded += 1
         return self._encode_one_uncached(prompt, dev)
 
-    def encode_batch(
-        self, prompts: Sequence[str], device: torch.device | str
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_batch(self, prompts: Sequence[str], device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode a batch of raw prompts, deduplicating identical prompts within the batch only."""
         if not prompts:
             raise ValueError("Cannot encode an empty prompt batch.")
@@ -444,7 +452,8 @@ def resolve_batch_prompt_embeds(
     raw_prompts = _extract_raw_prompts_from_batch(micro_batch)
     if not raw_prompts:
         raise KeyError(
-            "MAGI-2 micro-batch must contain 'raw_prompt' for on-demand Qwen3.5-27B encoding (or pre-supplied 'prompt_embeds')."
+            "MAGI-2 micro-batch requires 'raw_prompt' for on-demand Qwen3.5-27B encoding "
+            "(or pre-supplied 'prompt_embeds')."
         )
     encoder = get_or_init_magi2_text_encoder(engine, device)
     return encoder.encode_batch(raw_prompts, device=device)

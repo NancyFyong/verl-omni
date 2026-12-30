@@ -214,9 +214,7 @@ def _simulate_prefix_no_grad(
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, float, float]:
     """Run ``k_idx`` no-grad Euler steps from fresh noise under the ``default`` student adapter."""
-    cur_v = sample_noise(
-        (gen_cfg.video_latent_channels, *grid), seed=sample_seed, stream=video_stream, device=device
-    )
+    cur_v = sample_noise((gen_cfg.video_latent_channels, *grid), seed=sample_seed, stream=video_stream, device=device)
     cur_a = sample_noise(
         (audio_len, gen_cfg.audio_latent_channels), seed=sample_seed, stream=audio_stream, device=device
     )
@@ -257,9 +255,7 @@ def _prepare_microbatch(
         "negative_prompt_embeds",
     )
     if guidance_scale != 1.0 and neg_embeds is None:
-        raise ValueError(
-            f"MAGI-2 teacher_guidance_scale={guidance_scale} != 1.0 requires 'negative_prompt_embeds'."
-        )
+        raise ValueError(f"MAGI-2 teacher_guidance_scale={guidance_scale} != 1.0 requires 'negative_prompt_embeds'.")
 
     batch_size = int(prompt_embeds.shape[0])
     num_steps = int(schedule.video_delta.numel())

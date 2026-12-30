@@ -694,7 +694,11 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
 
     def train_batch(self, data: TensorDict, loss_function: Callable) -> Any:
         outputs = super().train_batch(data, loss_function)
-        DiffusionModelBase.get_class(self.model_config).after_optimizer_step(self, data)
+        extra_metrics = DiffusionModelBase.get_class(self.model_config).after_optimizer_step(self, data)
+        if isinstance(extra_metrics, dict) and isinstance(outputs, dict):
+            metrics = outputs.setdefault("metrics", {})
+            for key, value in extra_metrics.items():
+                metrics[key] = list(value) if isinstance(value, (list, tuple)) else [value]
         return outputs
 
     def eval_mode(self, **kwargs):
@@ -1038,6 +1042,11 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
         self.checkpoint_manager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
+        model_cfg = getattr(self, "model_config", None)
+        if model_cfg is not None:
+            adapter_cls = DiffusionModelBase.peek_class(model_cfg.architecture, model_cfg.algorithm)
+            if adapter_cls is not None:
+                adapter_cls.save_extra_state(self, local_path, global_step)
         if save_aux and hdfs_path is not None:
             from verl.utils.misc import hdfs_io
 
@@ -1090,6 +1099,12 @@ class DiffusersFSDPEngine(LoRAAdapterMixin, BaseEngine, ABC):
                 if name in pending:
                     self._restore_aux_optimizer_state(name, pending.pop(name))
             self._pending_aux_optimizer_state = pending or None
+
+        model_cfg = getattr(self, "model_config", None)
+        if model_cfg is not None:
+            adapter_cls = DiffusionModelBase.peek_class(model_cfg.architecture, model_cfg.algorithm)
+            if adapter_cls is not None:
+                adapter_cls.load_extra_state(self, local_path)
 
         torch.distributed.barrier()
         if self._is_offload_param:
