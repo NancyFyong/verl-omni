@@ -1,6 +1,6 @@
 # BAGEL-7B-MoT FlowGRPO training
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 [BAGEL-7B-MoT](https://github.com/ByteDance-Seed/BAGEL) is a
 Mixture-of-Transformers model supporting both image understanding and
@@ -10,7 +10,52 @@ cannot be loaded by diffusers and uses its own weight-loading path via
 [How to Integrate a Non-Diffusers Model for FlowGRPO Training](../../../docs/contributing/integrating_a_non_diffusers_model.md)
 for the integration architecture.
 
-## Prerequisites
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. [Download BAGEL](#install-and-download-bagel) to
+`~/models/ByteDance-Seed/BAGEL-7B-MoT`, then [convert the OCR splits](#prepare-the-ocr-dataset).
+The Qwen3-VL scorer reads the generated images. The Ascend launcher is
+[not yet supported](#ocr-training).
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/flowgrpo_trainer/bagel/run_bagel_ocr_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Confirm that OCR scores and a finite `actor/ratio_mean` appear after
+the first update. Check that merged LoRA weight synchronization is enabled:
+a run that binds no adapters can generate images without applying the update.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/bagel/run_bagel_ocr_lora.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 8 | Unsupported | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/bagel/run_bagel_ocr_lora_npu.sh) — [merged weight sync is unvalidated](#run-training) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [PickScore](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/bagel/run_bagel_pickscore_lora.sh) |
+| CUDA | FSDP2 | V0 | Full | 4 | Available | [PickScore](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/bagel/run_bagel_pickscore.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Merged LoRA | CUDA OCR | Available | Keep merged weight sync enabled so the fused rollout layers receive updates. |
+| LoRA weight sync | Ascend OCR | Unsupported | The [NPU launcher](#ocr-training) is not a supported recipe until merged synchronization is validated on Ascend. |
+
+## Install and download BAGEL
 
 - Install VeRL-Omni (see [installation guide](../../../docs/start/install.md)).
 
@@ -29,7 +74,7 @@ ground-truth text for evaluating image-generation quality.  Prompts are
 stored in standard chat-message format for the agent loop (see
 ``bagel_ocr.py``).
 
-### Prepare the dataset
+### Prepare the OCR dataset
 
 Preprocess the raw OCR data into parquet:
 
@@ -78,7 +123,7 @@ reward function lives entirely in ``verl_omni/utils/reward_score/pickscore_rewar
 — there is **no** separate vLLM reward model deployment, so the GPU is shared
 between the actor and the reward computation.
 
-### Prepare the dataset
+### Prepare the PickScore dataset
 
 The raw PickScore dataset (``train.txt`` / ``test.txt``) should be downloaded
 from the [flow_grpo repository](https://github.com/yifan123/flow_grpo/tree/main/dataset/pickscore).

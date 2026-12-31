@@ -1,6 +1,6 @@
 # Train Cosmos3 with FlowGRPO (V1 Sync Trainer)
 
-Last updated: 12/24/2026
+Last updated: 12/27/2026
 
 Online LoRA FlowGRPO recipes for NVIDIA Cosmos3 visual world models covering
 Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
@@ -10,7 +10,49 @@ Text-to-Image (T2I) and first-frame Image-to-Video (I2V) through the shared
 > by NVIDIA's model license terms rather than `verl-omni`'s Apache-2.0 license.
 > Review and accept the applicable model license terms before downloading weights.
 
-## Support Matrix
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs, accept the Cosmos3 license and stage `nvidia/Cosmos3-Edge`.
+[Prepare the Pick-a-Pic prompts](#data-preparation) for T2I and make the
+PickScore weights available. Replace the model path below.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+MODEL_PATH=/path/to/Cosmos3-Edge \
+bash examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check for a PickScore value on the generated images and a finite actor update
+at step 1. First-frame I2V requires a different split and reward model.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [Edge T2I with PickScore](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_t2i_pickscore_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [Edge I2V with VideoAlign](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/cosmos3/run_cosmos3_edge_i2v_videoalign_lora_v1.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| First-frame I2V | Edge | Available | Supply a first frame and the VideoAlign weights, not the T2I prompt split. |
+| First-frame I2V | Super-Text2Image | Unsupported | The [checkpoint restrictions](#checkpoint-coverage) exclude video inputs for this text-to-image checkpoint. |
+
+## Checkpoint coverage
 
 | Checkpoint | Params | T2I | First-Frame I2V | Status |
 | --- | ---: | --- | --- | --- |

@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video OmniNFT
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This recipe trains LoRA adapters for
 `diffusers/LTX-2.3-Diffusers`
@@ -12,6 +12,50 @@ routes independent reward components to its video and audio branches.
 The configuration uses FSDP2, sequence-parallel size one, and four TP=4
 rollout replicas. Each replica serves one sample at a time, with rollout CPU
 offload disabled. The recipe sets `actor_rollout_ref.rollout.max_num_seqs=1`.
+
+## Quick start
+
+### Prerequisites
+
+Use 16 Ascend NPUs with the [NPU environment](../../../docs/start/install_npu.md).
+[Convert the VGGSound metadata](#prepare-data) and [stage the model assets](#prepare-model-assets).
+The command assumes the default `data/omninft/vggsound/verl_omni` splits,
+the local LTX-2.3 pipeline and all five reward models.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/omninft_trainer/ltx2/run_ltx2_3_omninft_lora_npu.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Confirm that all five scorers return values and the first update reports
+finite `actor/video/policy_loss` and `actor/audio/policy_loss`. Check
+[reward routing](#reward-routing) if only one branch receives a signal.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| Ascend NPU | FSDP2 | V0 | LoRA | 16 | Available | [LTX-2.3 audio-video](https://github.com/verl-project/verl-omni/blob/main/examples/omninft_trainer/ltx2/run_ltx2_3_omninft_lora_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Native scorers | Ascend | Available | Check the five [reward placements](#reward-routing) against the visible NPUs before scaling down. |
+| Local weights | LTX-2.3 | Available | Use `MODEL_PATH` for the generation pipeline and `REWARD_ROOT` for scorer assets. |
+
+## Pipeline requirements
 
 The actor uses `model_type=diffusion_nft_model` with `algorithm=omni_nft`.
 The shared NFT engine delegates modality-specific training inputs and loss

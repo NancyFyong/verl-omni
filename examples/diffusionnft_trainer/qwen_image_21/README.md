@@ -1,9 +1,56 @@
 # Qwen-Image 2.1 DiffusionNFT LoRA
 
-Last updated: 12/13/2026
+Last updated: 12/27/2026
 
 Train LoRA adapters for text-to-image OCR or image editing with one to four ordered reference images.
 Only the DiT adapters receive updates. The base DiT, Qwen3-VL encoder, VAE, and reward model stay frozen.
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. [Stage the pinned generator and OCR judge](#model-setup)
+and [convert the text prompts](#prepare-data). Replace the paths below with
+your local checkpoints and parquet splits.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+QWEN21_MODEL_PATH=/models/Qwen-Image-2.1 \
+QWEN21_REWARD_MODEL_PATH=/models/Qwen3-VL-8B-Instruct \
+QWEN21_TRAIN_DATA=/data/qwen21-ocr/train.parquet \
+QWEN21_VAL_DATA=/data/qwen21-ocr/val.parquet \
+QWEN21_OUTPUT_DIR=/checkpoints/qwen21-ocr \
+bash examples/diffusionnft_trainer/qwen_image_21/run_qwen_image_21_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Confirm that the OCR judge scores generated text and the first update reports
+finite `actor/positive_loss` and `actor/negative_loss`. This run does not test
+reference-image conditioning.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/qwen_image_21/run_qwen_image_21_ocr_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 | Available | [Reference editing](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/qwen_image_21/run_qwen_image_21_edit_lora_v1.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Text rendering | OCR | Available | The OCR judge reads the generated image. Set the reward checkpoint separately from the generator. |
+| Reference editing | Edit | Available | Use one to four ordered reference images and the [edit converter](#image-editing); evaluation uses PickScore. |
 
 ## Model setup
 

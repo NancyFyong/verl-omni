@@ -1,6 +1,6 @@
 # DPO Training
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This directory contains examples for **direct-preference** training (DPO and
 related losses). Four workflows are supported:
@@ -15,6 +15,61 @@ related losses). Four workflows are supported:
 4. **MiniCPM offline DPO** — turn-based preference rows train MiniCPM
    multimodal understanding through the omni trainer; see the
    [MiniCPM recipe](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/minicpm/README.md).
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs on one node. Follow the [Qwen-Image OCR setup](../../docs/examples/flowgrpo_trainer.md#installation)
+through model preparation. The launcher reads `train.parquet` and `test.parquet`
+from `$WORKSPACE/data/ocr/qwen_image` (`WORKSPACE` defaults to `$HOME`).
+For **online** DPO use prompts, not pre-ranked pairs. See the
+[Qwen3-Omni](#qwen3-omni-offline-dpo) and [SD3.5](#sd35-offline-dpo)
+sections if you already have preference pairs.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that candidate images receive OCR scores and the actor reports
+a finite `actor/dpo_loss`. Only one chosen/rejected pair per prompt
+enters the update, not the whole rollout group.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [Online Qwen-Image](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_v1.sh) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [Online Qwen-Image](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 16 | Available | [Online Qwen-Image](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/qwen_image/run_qwen_image_online_dpo_lora_npu.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 4 | Available | [Offline Qwen3-Omni](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/qwen3_omni/run_qwen3_omni_omni_preference_lora.sh) |
+| CUDA | FSDP | V0 | LoRA | 1 | Available | [Offline SD3.5](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 1 | Available | [Offline SD3.5](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Online ranking | Qwen-Image | Available | Generate candidates from prompts and use OCR to select a pair. Do not supply offline pairs. |
+| Offline pairs | SD3.5 and Omni | Available | Use pre-ranked data. See also the [MiniCPM recipe](../../docs/examples/minicpm/dpo_trainer_minicpm.md) for separate image and audio splits. |
+
+## Benchmarks and tools
+
+- [VLM judge evaluation](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/qwen3_omni/eval_vlm_as_judge.sh)
+
+## Training modes
 
 For implementation details on adding or extending direct-preference algorithms,
 see
@@ -40,7 +95,7 @@ in [Examples - FlowGRPO Trainer](https://verl-omni.readthedocs.io/en/latest/exam
 then `examples/flowgrpo_trainer/data_process/qwenimage_ocr.py` to write
 `$WORKSPACE/data/ocr/qwen_image/train.parquet` and `test.parquet`).
 
-### Run
+### Online training
 
 #### NVIDIA GPU
 
@@ -358,6 +413,10 @@ bash examples/dpo_trainer/sd35/run_sd35_medium_offline_dpo_lora.sh \
   data.train_files=data/offline_dpo/train.parquet \
   data.val_files=data/offline_dpo/test.parquet
 ```
+
+On Ascend, use `run_sd35_medium_offline_dpo_lora_npu.sh` with the same file
+overrides. It uses a microbatch of four and resumes from an existing checkpoint
+by default. Pass `trainer.resume_mode=disable` to start from scratch.
 
 During training, `run_sd35_medium_offline_dpo_lora.sh` sets
 `algorithm.sample_source=offline` and loads `OfflineDPODataset` via

@@ -1,10 +1,57 @@
 # MiniCPM-o 4.5 simplex thinker OPD
 
-Last updated: 11/06/2026.
+Last updated: 12/27/2026
 
 This recipe implements the first, thinker-stage part of [RFC #565](https://github.com/verl-project/verl-omni/issues/565), under [#345](https://github.com/verl-project/verl-omni/issues/345). The student generates a complete text response; a frozen teacher scores the same tokens and verl's on-policy distillation loss updates the student.
 
 It is the [MiniCPM-o GSPO recipe](https://github.com/verl-project/verl-omni/blob/main/examples/gspo_trainer/README.md#training-with-minicpm-o-45-avqa) plus a `distillation.*` group, the same composition as the [Qwen3-Omni OPD recipe](../../../docs/algo/omni_opd.md). Data loading, prompt parity, and rollout are unchanged from GSPO; the wrapper additionally sets `use_remove_padding=false` — the packed layout has not been validated with OPD — and adds the teacher.
+
+## Quick start
+
+### Prerequisites
+
+Use eight CUDA GPUs on one node: four for the student and four for the
+teacher. Follow [Weights and dependencies](#weights-and-dependencies)
+and [convert AVQA](#data). Use different MiniCPM-o checkpoints with
+matching tokenizers. Replace the paths below if needed.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+STUDENT_MODEL="$HOME/models/MiniCPM-o-4_5-student" \
+TEACHER_MODEL="$HOME/models/MiniCPM-o-4_5" \
+bash examples/opd_trainer/minicpm_o/run_simplex_opd_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Confirm the teacher scores the student's exact response tokens with
+finite log probabilities and the student completes an update. If the
+distillation signal is zero, check that both paths do not point to the
+same weights.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 4 + 4 | Available | [Thinker](https://github.com/verl-project/verl-omni/blob/main/examples/opd_trainer/minicpm_o/run_simplex_opd_lora.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 8 | Available | [Talker GSPO smoke](https://github.com/verl-project/verl-omni/blob/main/examples/opd_trainer/minicpm_o/run_talker_opd_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Thinker distillation | AVQA and MMK12 | Available | Use compatible student and teacher tokenizers. Score the student's response, not a newly sampled teacher answer. |
+| Video or multiple audio clips | Thinker | Unsupported | The [simplex input contract](#supported-scope) excludes video and multiple audio clips per prompt. |
+| Teacher-forced codec scoring | Talker | Unsupported | The [talker launcher](https://github.com/verl-project/verl-omni/blob/main/examples/opd_trainer/minicpm_o/run_talker_opd_lora.sh) disables distillation because the engine cannot score codec tokens for this model. |
 
 ## Supported scope
 

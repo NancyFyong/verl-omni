@@ -1,6 +1,6 @@
 # Agentic LLM RPCO trainer
 
-Last updated: 12/19/2026
+Last updated: 12/27/2026
 
 This recipe runs RPCO stage-3 GRPO on the UniCoT Self-Reflection and Breakdown
 datasets. The trainable agent LLM calls two frozen services:
@@ -14,6 +14,54 @@ RPCO combines reflection, plan, format, tool, result, and improve rewards from
 `verl_omni.utils.reward_score.agentic_multidim_reward`. Trajectories come from
 `image_gen_tool_agent` + `OmniAgentLoopManager`, and parquet rows are built by
 `build_unicot_agentic_rl`.
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. [Start both frozen tools](#start-the-frozen-tools) in separate
+terminals on GPUs 0 and 1. Prepare the UniCoT caches for the reflection and
+breakdown splits, or set `UNICOT_REFLECTION_DIR` and `UNICOT_BREAKDOWN_DIR`.
+The agent starts from `Qwen/Qwen3-VL-2B-Instruct` unless you set `RPCO_INIT_CKPT`.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+CUDA_VISIBLE_DEVICES=2,3 N_GPUS=2 MLFLOW_TRACE_BACKEND="" \
+bash examples/agenticllmgrpo_trainer/agent_llm/run_agentic_rpco.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Confirm that both services receive requests and the agent completes an update.
+This command disables MLflow. To inspect the generated image and judge response,
+[enable rollout tracing](#rollout-tracing) on a subsequent run.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | verl PPO | Full | 2 + 2 | Available | [UniCoT stage 3](https://github.com/verl-project/verl-omni/blob/main/examples/agenticllmgrpo_trainer/agent_llm/run_agentic_rpco.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Tool calls | UniCoT | Available | Run the [two frozen services](#start-the-frozen-tools) outside the training pool. The policy updates the agent, not the generator or judge. |
+| Rollout tracing | Stage 3 | Available | Use [rollout tracing](#rollout-tracing) to inspect prompts, tool responses and the final reward. |
+
+## Benchmarks and tools
+
+- [Image generation service](https://github.com/verl-project/verl-omni/blob/main/examples/agenticllmgrpo_trainer/agent_llm/run_image_gen_tool_server.sh)
+- [Judge service](https://github.com/verl-project/verl-omni/blob/main/examples/agenticllmgrpo_trainer/agent_llm/run_judge_image_tool_server.sh)
 
 ## Start the frozen tools
 

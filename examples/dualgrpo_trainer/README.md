@@ -1,8 +1,54 @@
 # DualGRPO Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example post-trains `Qwen-Image` with **DualGRPO** on reasoning-heavy text-to-image prompts from [R2I-Bench](https://github.com/PLUM-Lab/R2I-Bench/tree/main/data/prompts). Rollout uses `vllm-omni`. The LLM text encoder and the diffusion transformer (DiT) are updated together from image-grounded rewards.
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs for the colocated LoRA recipe. [Convert the R2I prompts](#prepare-the-dataset)
+under `$WORKSPACE/data/r2i_bench/qwen_image` and [prepare Qwen-Image and
+both rewards](#prepare-the-models). Start with the smaller UnifiedReward judge.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Inspect a rewritten prompt and confirm that both AR and DiT rewards are
+present before the first actor update. A malformed judge response can
+suppress the image reward.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V0 | LoRA | 4 | Available | [Colocated](https://github.com/verl-project/verl-omni/blob/main/examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora.sh) |
+| CUDA | FSDP2 | V0 | Full | 4 | Available | [Colocated](https://github.com/verl-project/verl-omni/blob/main/examples/dualgrpo_trainer/qwen_image/run_qwen_image.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 4 + 2 | Available | [Async reward](https://github.com/verl-project/verl-omni/blob/main/examples/dualgrpo_trainer/qwen_image/run_qwen_image_lora_async_reward.sh) |
+| CUDA | FSDP2 | V0 | Full | 4 + 2 | Available | [Async reward](https://github.com/verl-project/verl-omni/blob/main/examples/dualgrpo_trainer/qwen_image/run_qwen_image_async_reward.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Dual reward | Colocated | Available | PickScore supervises the prompt rewrite and UnifiedReward scores the generated image. |
+| Async reward | Separate pool | Available | Reserve two extra GPUs for the larger judge. This is a reward placement change, not an async trainer. |
+
+## DualGRPO background
 
 DualGRPO is the reinforcement-learning stage of [Think-Then-Generate: Reasoning-Aware Text-to-Image Diffusion with LLM Encoders](https://openreview.net/forum?id=RAULvuDNNP) ([arXiv:2601.10332](https://arxiv.org/abs/2601.10332)). In that paradigm, the LLM encoder reasons about a raw user prompt and rewrites it; embeddings of the rewritten prompt condition the DiT. The paper first activates this think-then-rewrite pattern with supervised fine-tuning. This directory runs the DualGRPO stage that follows. The data preprocessor inserts the think-then-rewrite system prompt used at rollout; it does not run that SFT stage.
 

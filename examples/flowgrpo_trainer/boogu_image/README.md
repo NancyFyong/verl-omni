@@ -1,6 +1,6 @@
 # Train Boogu-Image with FlowGRPO
 
-Last updated: 10/17/2026
+Last updated: 12/27/2026
 
 RL post-training for [Boogu-Image-0.1-Base](https://huggingface.co/Boogu/Boogu-Image-0.1-Base)
 (text-to-image) and [Boogu-Image-0.1-Edit](https://huggingface.co/Boogu/Boogu-Image-0.1-Edit)
@@ -10,7 +10,52 @@ run is T2I or Edit depending on whether the dataset carries condition
 images. The Turbo variants (4-step Decoupled-DMD, `BooguImageTurboPipeline`)
 are out of scope until vllm-omni supports that pipeline class.
 
-## Prerequisites
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs. [Install Boogu](#install-boogu) on the trainer workers,
+then [convert the OCR prompts](#data) under `$HOME/data/ocr`. The launcher
+expects `train.parquet` and `test.parquet` under `data/ocr/boogu_image`.
+Use the Base checkpoint for this text-to-image run, not Edit or Turbo. Let
+`hf download` fetch the weights or set `MODEL_PATH` to a local snapshot.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+WORKSPACE="$HOME" \
+bash examples/flowgrpo_trainer/boogu_image/run_boogu_image_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check for a finite `actor/ratio_mean` and OCR scores after the first update.
+If the scores stay flat on longer runs, verify that the converter and rollout
+use the same chat template, including for the empty negative prompt.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [Base OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/boogu_image/run_boogu_image_ocr_lora_v1.sh) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [Base OCR](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/boogu_image/run_boogu_image_ocr_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Guided sampling | Base OCR | Available | Use the same chat template for the positive prompt and empty negative prompt. |
+| Image editing | TI2I | Available | See the [edit input requirements](#edit-ti2i-specifics) before changing the model and data. |
+
+## Install Boogu
 
 On top of the [standard install](../../../docs/start/install.md):
 

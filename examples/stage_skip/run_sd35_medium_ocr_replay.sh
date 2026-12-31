@@ -32,7 +32,7 @@ die() {
 }
 
 [[ "$NUM_STEPS" =~ ^[1-9][0-9]*$ ]] || die "NUM_STEPS must be a positive integer."
-STEP_LIST="[$(seq -s, 1 "$NUM_STEPS")]"
+STEP_LIST="[$(seq 1 "$NUM_STEPS" | paste -sd, -)]"
 
 if [ -n "$(ls -A "$DUMP_DIR" 2>/dev/null)" ]; then
     die "$DUMP_DIR already holds a dump. Set STAGE_SKIP_RUN_DIR to a fresh directory to record step 1."

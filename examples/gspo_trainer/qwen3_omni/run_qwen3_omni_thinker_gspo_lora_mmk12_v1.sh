@@ -10,7 +10,7 @@
 #   pip install math-verify    # required by mmk12_reward.py
 #   pip install qwen-vl-utils  # required for multimodal data processing
 
-set -x
+set -euo pipefail
 
 # Make verl_omni available to Ray workers
 export VERL_USE_EXTERNAL_MODULES=${VERL_USE_EXTERNAL_MODULES:+${VERL_USE_EXTERNAL_MODULES},}verl_omni
@@ -19,7 +19,17 @@ MODEL_PATH=${MODEL_PATH:-"$HOME/models/Qwen/Qwen3-Omni-30B-A3B-Instruct"}
 TRAIN_FILE=${TRAIN_FILE:-"$HOME/data/mmk12/train.parquet"}
 VAL_FILE=${VAL_FILE:-"$HOME/data/mmk12/test.parquet"}
 
+recipe_args=(trainer.nnodes=1)
+if [[ ${MMK12_NPU_WRAPPER:-0} != 1 ]]; then
+    recipe_args+=(
+        reward.custom_reward_function.path=verl_omni/utils/reward_score/mmk12_reward.py
+        trainer.logger='["console","wandb"]'
+        trainer.n_gpus_per_node=4
+    )
+fi
+
 python3 -m verl_omni.trainer.main_omni \
+    "${recipe_args[@]}" \
     data.train_files="${TRAIN_FILE}" \
     data.val_files="${VAL_FILE}" \
     data.train_batch_size=128 \
@@ -74,16 +84,12 @@ python3 -m verl_omni.trainer.main_omni \
     algorithm.use_kl_in_reward=False \
     reward.reward_manager.source=register \
     reward.reward_manager.name=naive \
-    reward.custom_reward_function.path=verl_omni/utils/reward_score/mmk12_reward.py \
     reward.custom_reward_function.name=compute_score \
     trainer.val_before_train=false \
     trainer.balance_batch=True \
     trainer.critic_warmup=0 \
-    trainer.logger='["console","wandb"]' \
     trainer.project_name=gspo \
     trainer.experiment_name=qwen3_omni_thinker_lora_mmk12 \
-    trainer.n_gpus_per_node=4 \
-    trainer.nnodes=1 \
     trainer.save_freq=50 \
     trainer.test_freq=10 \
     trainer.total_epochs=10 \

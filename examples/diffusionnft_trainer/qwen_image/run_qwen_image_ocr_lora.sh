@@ -1,9 +1,19 @@
+#!/usr/bin/env bash
 # DEPRECATED (v0): superseded by run_qwen_image_ocr_lora_v1.sh (V1 sync, the default since v0.3.0).
 # Qwen-Image DiffusionNFT LoRA RL, vllm_omni rollout
-set -x
+set -euo pipefail
 
-# Set WORKSPACE to any writable directory; defaults to $HOME
+# Run from the repo root for the reward script. WORKSPACE defaults to $HOME.
 WORKSPACE=${WORKSPACE:-$HOME}
+num_devices=${NUM_GPUS_ACTOR_ROLLOUT_REWARD:-4}
+ROLLOUT_TP=${ROLLOUT_TP:-1}
+REWARD_TP=${REWARD_TP:-4}
+
+if ! [[ $num_devices =~ ^[1-9][0-9]*$ && $ROLLOUT_TP =~ ^[1-9][0-9]*$ && $REWARD_TP =~ ^[1-9][0-9]*$ ]] ||
+    (( num_devices % ROLLOUT_TP || num_devices % REWARD_TP )); then
+    echo "NUM_GPUS_ACTOR_ROLLOUT_REWARD must be a positive multiple of both ROLLOUT_TP and REWARD_TP." >&2
+    exit 1
+fi
 
 ocr_train_path=$WORKSPACE/data/ocr/train.parquet
 ocr_test_path=$WORKSPACE/data/ocr/test.parquet
@@ -12,25 +22,26 @@ model_name=Qwen/Qwen-Image
 reward_model_name=Qwen/Qwen3-VL-8B-Instruct
 reward_function_path=verl_omni/utils/reward_score/genrm_ocr.py
 
-NUM_GPUS_ACTOR_ROLLOUT_REWARD=4
-ROLLOUT_TP=1
-REWARD_TP=4
 IMAGE_RESOLUTION=512
 
 ENGINE=vllm_omni
 REWARD_ENGINE=vllm
 
+recipe_args=(trainer.use_v1=false)
+if [[ ${QWEN_IMAGE_NPU_WRAPPER:-0} != 1 ]]; then
+    recipe_args+=('trainer.logger=["console", "wandb"]')
+fi
 
 python3 -m verl_omni.trainer.main_diffusion \
-    trainer.use_v1=false \
-    data.train_files=$ocr_train_path \
-    data.val_files=$ocr_test_path \
+    "${recipe_args[@]}" \
+    "data.train_files=$ocr_train_path" \
+    "data.val_files=$ocr_test_path" \
     data.train_max_samples=7200 \
     data.train_batch_size=24 \
     data.max_prompt_length=256 \
     actor_rollout_ref.model.algorithm=diffusion_nft \
     actor_rollout_ref.model.model_type=diffusion_nft_model \
-    actor_rollout_ref.model.path=$model_name \
+    "actor_rollout_ref.model.path=$model_name" \
     actor_rollout_ref.model.lora_rank=64 \
     actor_rollout_ref.model.lora_alpha=128 \
     actor_rollout_ref.model.policy_state_adapters='["default","old"]' \
@@ -50,7 +61,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP \
     actor_rollout_ref.rollout.name=$ENGINE \
     actor_rollout_ref.rollout.n=16 \
-    actor_rollout_ref.rollout.agent.num_workers=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / ROLLOUT_TP)) \
+    actor_rollout_ref.rollout.agent.num_workers=$((num_devices / ROLLOUT_TP)) \
     actor_rollout_ref.rollout.load_format=safetensors \
     actor_rollout_ref.rollout.layered_summon=True \
     actor_rollout_ref.rollout.calculate_log_probs=False \
@@ -68,21 +79,21 @@ python3 -m verl_omni.trainer.main_diffusion \
     algorithm.old_policy_decay_schedule=delayed_linear_to_0_999 \
     algorithm.old_policy_update_interval=2 \
     algorithm.adv_mode=continuous \
-    reward.num_workers=$((NUM_GPUS_ACTOR_ROLLOUT_REWARD / REWARD_TP)) \
+    reward.num_workers=$((num_devices / REWARD_TP)) \
     reward.reward_model.enable=True \
-    reward.reward_model.model_path=$reward_model_name \
+    "reward.reward_model.model_path=$reward_model_name" \
     reward.reward_model.rollout.name=$REWARD_ENGINE \
     reward.reward_model.rollout.tensor_model_parallel_size=$REWARD_TP \
-    reward.custom_reward_function.path=$reward_function_path \
+    "reward.custom_reward_function.path=$reward_function_path" \
     reward.custom_reward_function.name=compute_score_ocr \
-    trainer.logger='["console", "wandb"]' \
     trainer.project_name=diffusion_nft \
     trainer.experiment_name=qwen_image_ocr_lora \
     trainer.log_val_generations=8 \
     trainer.val_before_train=False \
-    trainer.n_gpus_per_node=$NUM_GPUS_ACTOR_ROLLOUT_REWARD \
+    trainer.n_gpus_per_node=$num_devices \
     trainer.nnodes=1 \
     trainer.save_freq=60 \
     trainer.test_freq=20 \
     trainer.total_epochs=1 \
-    trainer.total_training_steps=300 "$@"
+    trainer.total_training_steps=300 \
+    "$@"

@@ -1,39 +1,63 @@
 # DiffusionNFT Trainer
 
-Last updated: 12/07/2026
+Last updated: 12/27/2026
 
 This example shows how to post-train `Qwen-Image` with DiffusionNFT on an OCR-style image generation task using `vllm-omni` rollout and a visual generative reward model (`Qwen3-VL-8B-Instruct` in this example).
 
 DiffusionNFT is a direct-preference / forward-process algorithm. Unlike PPO-style FlowGRPO training, this example trains from final clean latents and uses an `old` LoRA adapter as the rollout policy while updating the `default` adapter.
 
-The [Qwen-Image 2.1 recipe](../../docs/examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md)
-covers data preparation and LoRA training for text-to-image OCR and reference-guided image editing.
+## Quick start
 
-MiniMax H3 DiffusionNFT recipes support text-to-audio-video (T2VA), first-frame
-image-to-audio-video (FL2VA), and multimodal reference-to-audio-video (Ref2VA):
+### Prerequisites
 
-- [`minimax_h3/run_minimax_h3_t2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_t2va_lora.sh)
-- [`minimax_h3/run_minimax_h3_fl2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_fl2va_lora.sh)
-- [`minimax_h3/run_minimax_h3_ref2va_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/run_minimax_h3_ref2va_lora.sh)
+Use four CUDA GPUs for Qwen-Image OCR. Follow [Installation](#installation)
+and [convert the prompts](#prepare-the-dataset). Unlike the FlowGRPO recipe,
+DiffusionNFT looks for both parquet splits directly in `$WORKSPACE/data/ocr`,
+not its `qwen_image/` subdirectory. The worker needs access to Qwen-Image
+and Qwen3-VL-8B-Instruct.
 
-They use the dedicated token-ID-native H3 AgentLoop; see the
-[MiniMax H3 recipe README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3/README.md) for model staging, data
-preparation, and launch instructions.
+### Run
 
-MiniMax-H3-Image (6-step PDD text-to-image and edit) has a dense-text OCR LoRA recipe:
-[`minimax_h3_image/run_minimax_h3_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/run_minimax_h3_image_ocr_lora.sh).
-See the
-[MiniMax H3 image recipe README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/minimax_h3_image/README.md)
-for checkpoint conversion, dense-text data preparation, and the PickScore + guarded-OCR + HPSv2.1 reward setup.
+From the repository root, run one training step:
 
-Boogu-Image-0.1-Base has a DiffusionNFT recipe as well:
-[`boogu_image/run_boogu_image_ocr_lora.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_ocr_lora.sh),
-and a CFG-free HPSv2.1 + PickScore + CLIPScore recipe on Pick-a-Pic prompts:
-[`boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh`](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/run_boogu_image_pickapic_preference_lora_v1.sh). See the
-[Boogu-Image recipe README](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/boogu_image/README.md) for its guided-CFG and LoRA-target
-constraints.
+```bash
+bash examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
 
-For the full installation guide, see [Installation](../../docs/start/install.md). For implementation details on adding or extending direct-preference diffusion algorithms, see `docs/contributing/integrating_a_new_direct_preference_algorithm_for_diffusion_model.md`.
+### Verify
+
+Look for finite `actor/positive_loss` and `actor/negative_loss` on the
+first update. This confirms that both terms were computed, not that
+the delayed `old` adapter refresh has run.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 4 | Available | [Qwen-Image OCR](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_v1.sh) |
+| CUDA | FSDP | V0 | LoRA | 4 | Available | [Legacy OCR](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 16 | Available | [Legacy OCR](https://github.com/verl-project/verl-omni/blob/main/examples/diffusionnft_trainer/qwen_image/run_qwen_image_ocr_lora_npu.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Adapter updates | Qwen-Image | Available | The old adapter generates samples and the default adapter learns from clean latents. |
+| Reference editing | Qwen-Image 2.1 | Available | Use the [2.1 recipe](../../docs/examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md) for ordered input images. |
+
+## Other models
+
+For model-specific data and weights, see [Boogu-Image](../../docs/examples/boogu_image/diffusionnft_trainer_boogu_image.md),
+[MiniMax H3 audio-video](../../docs/examples/minimax_h3/diffusionnft_trainer_minimax_h3.md),
+[MiniMax H3 Image](../../docs/examples/minimax_h3_image/diffusionnft_trainer_minimax_h3_image.md)
+or [Qwen-Image 2.1](../../docs/examples/qwen_image_21/diffusionnft_trainer_qwen_image_21.md).
+For algorithm integration, see the [direct-preference guide](../../docs/contributing/integrating_a_new_direct_preference_algorithm_for_diffusion_model.md).
 
 ## Installation
 

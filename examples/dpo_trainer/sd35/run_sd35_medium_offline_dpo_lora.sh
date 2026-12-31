@@ -1,5 +1,6 @@
-# SD3 offline DPO training on pre-ranked image pairs
-set -x
+#!/usr/bin/env bash
+# SD3.5 offline DPO training on pre-ranked image pairs.
+set -euo pipefail
 
 # Set WORKSPACE to any writable directory; defaults to $HOME.
 # Pair parquet defaults to $WORKSPACE/data/offline_dpo/. Override with OFFLINE_DPO_*_PATH.
@@ -13,8 +14,17 @@ custom_chat_template='{% for message in messages %}{% if message['\''role'\''] =
 
 NUM_GPUS_ACTOR=1
 
+recipe_args=(trainer.use_v1=false)
+if [[ ${SD35_NPU_WRAPPER:-0} != 1 ]]; then
+    recipe_args+=(
+        actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=8
+        trainer.resume_mode=disable
+        trainer.logger='["console", "wandb"]'
+    )
+fi
+
 python3 -m verl_omni.trainer.main_diffusion \
-    trainer.use_v1=false \
+    "${recipe_args[@]}" \
     algorithm.trainer_type=direct_preference \
     algorithm.sample_source=offline \
     algorithm.paired_preference=true \
@@ -25,7 +35,7 @@ python3 -m verl_omni.trainer.main_diffusion \
     data.custom_cls.path=pkg://verl_omni.utils.dataset.offline_dpo_dataset \
     data.custom_cls.name=OfflineDPODataset \
     data.custom_cls.collate_fn=offline_dpo_collate_fn \
-    actor_rollout_ref.model.path=$model_name \
+    "actor_rollout_ref.model.path=$model_name" \
     actor_rollout_ref.model.algorithm=dpo \
     actor_rollout_ref.model.model_type=diffusion_dpo_model \
     actor_rollout_ref.model.custom_chat_template="\"$custom_chat_template\"" \
@@ -39,17 +49,15 @@ python3 -m verl_omni.trainer.main_diffusion \
     actor_rollout_ref.actor.optim.lr=2e-4 \
     actor_rollout_ref.actor.optim.weight_decay=0.0001 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \
-    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=8 \
     actor_rollout_ref.actor.fsdp_config.model_dtype=bfloat16 \
     actor_rollout_ref.actor.fsdp_config.param_offload=False \
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
     actor_rollout_ref.rollout.name=vllm_omni \
-    trainer.resume_mode=disable \
-    trainer.logger='["console", "wandb"]' \
     trainer.project_name=offline_dpo \
     trainer.experiment_name=sd3_offline_dpo_lora \
     trainer.val_before_train=false \
     trainer.n_gpus_per_node=$NUM_GPUS_ACTOR \
     trainer.save_freq=30 \
     trainer.total_epochs=300 \
-    trainer.total_training_steps=1000 "$@"
+    trainer.total_training_steps=1000 \
+    "$@"

@@ -1,6 +1,6 @@
 # LTX-2.3 audio-video FlowGRPO
 
-Last updated: 12/20/2026
+Last updated: 12/27/2026
 
 These recipes train `dg845/LTX-2.3-Diffusers` LoRA adapters for text-to-audio-video
 (T2AV) or single-first-frame text-and-image-to-audio-video (TI2VA) generation with
@@ -9,6 +9,54 @@ and the CLAP plus ImageBind rewards.
 The checkpoint advertises `_class_name: LTX2Pipeline`; the registered rollout
 adapter uses vLLM-Omni's LTX-2.3-specific `LTX23Pipeline` implementation behind
 that checkpoint architecture key.
+
+## Quick start
+
+### Prerequisites
+
+Start with the text-only input path on eight CUDA GPUs.
+[Convert the prompt splits](#prepare-data) and [install the reward dependencies](#install-reward-dependencies).
+The V1 launcher uses `dg845/LTX-2.3-Diffusers` and reads both parquet files
+from `$WORKSPACE/data/vid_prompt/verl_omni`. Set `IMAGEBIND_MODEL_PATH`
+to your local `imagebind_huge.pth`.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+NUM_GPUS=8 bash examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check for both CLAP and ImageBind scores and a finite `actor/ratio_mean`.
+Use the TI2VA converter only when each row has a first-frame image;
+the text-only run does not need one.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 8 | Available | [T2AV auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_v1.sh) |
+| Ascend NPU | FSDP | V1 sync | LoRA | 16 | Available | [T2AV auto-detect](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_v1.sh) |
+| CUDA | FSDP2 | V1 sync | LoRA | 8 | Available | [TI2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/run_ltx2_3_ti2va_lora_v1.sh) |
+| CUDA | FSDP | V0 | LoRA | 8 | Available | [T2AV](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora.sh) |
+| Ascend NPU | FSDP | V0 | LoRA | 16 | Available | [T2AV](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/run_ltx2_3_t2av_lora_npu.sh) |
+| CUDA | FSDP2 | V0 | LoRA | 8 | Available | [TI2VA](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/ltx2/run_ltx2_3_ti2va_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Audio-video reward | V1 | Available | [CLAP and ImageBind](#v1-scorer-configuration) score the joint output. Keep the audio track in the rollout. |
+| First-frame input | TI2VA | Available | Use the [TI2VA data](#prepare-data) and launcher, not the text-only T2AV command. |
 
 ## Prepare data
 

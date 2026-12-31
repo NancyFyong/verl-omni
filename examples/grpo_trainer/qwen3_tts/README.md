@@ -1,6 +1,6 @@
 # Qwen3-TTS GRPO with an audio reward
 
-Last updated: 11/18/2026.
+Last updated: 12/27/2026
 
 This example full-parameter tunes the codec-0 policy of
 `Qwen/Qwen3-TTS-12Hz-0.6B-Base`. It uses verl's stock GRPO advantage,
@@ -11,6 +11,57 @@ candidate can be decoded and scored as audio.
 The launcher follows the V1 omni-model integration guide: it calls
 `verl_omni.trainer.main_omni` and expresses the recipe as CLI overrides on the
 standard `omni_trainer` config, without a model-specific Trainer or config tree.
+
+## Quick start
+
+### Prerequisites
+
+Use two CUDA GPUs for training. [Install the pinned TTS package](#install),
+[prepare disjoint parquet splits and one speaker embedding](#data), and
+start an [HTTP audio scorer](#audio-scorer-protocol) reachable from the
+workers. Replace all paths and the scorer URL below.
+
+### Run
+
+From the repository root, run two training steps:
+
+```bash
+MODEL_PATH=/path/to/Qwen3-TTS-12Hz-0.6B-Base \
+TRAIN_FILE=/path/to/train.parquet \
+VAL_FILE=/path/to/fixed-validation-100.parquet \
+SPK_EMBED_PATH=/path/to/speaker.json \
+SCORER_URL=http://scorer-host:18080/score \
+TOTAL_TRAINING_STEPS=2 TEST_FREQ=-1 SAVE_FREQ=-1 RESUME_MODE=disable \
+OUTPUT_DIR=outputs/qwen3_tts_grpo_smoke \
+bash examples/grpo_trainer/qwen3_tts/run_qwen3_tts_grpo.sh \
+  trainer.val_before_train=false trainer.log_val_generations=0
+```
+
+### Verify
+
+Confirm the scorer returns finite rewards for decoded audio and both
+updates finish. The second rollout exercises weight synchronization.
+To measure speech quality, restore validation and compare the same prompts
+across checkpoints.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | Full | 2 | Available | [Codec-0](https://github.com/verl-project/verl-omni/blob/main/examples/grpo_trainer/qwen3_tts/run_qwen3_tts_grpo.sh) |
+| CUDA | FSDP | V1 sync | LoRA | 2 | Available | [Hindi SFT adapter](https://github.com/verl-project/verl-omni/blob/main/examples/grpo_trainer/qwen3_tts/run_qwen3_tts_hindi_grpo.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| External scoring | Codec-0 | Available | Use the [HTTP protocol](#audio-scorer-protocol) and a scorer reachable from every worker. |
+| Adapter tuning | Hindi | Available | The [Hindi recipe](#hindi-sft-lora-recipe) starts from SFT weights rather than the base model used above. |
+
+## Training scope
 
 SpeechJudge-BTRM is one possible pointwise scorer. SpeechJudge's published vLLM
 entry point targets the pairwise generative GRM, while BTRM uses a scalar reward

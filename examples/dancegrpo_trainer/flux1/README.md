@@ -1,6 +1,6 @@
 # FLUX.1-dev DanceGRPO
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This directory contains an Ascend NPU-only launcher for full-parameter
 FLUX.1-dev DanceGRPO training with HPSv2 reward. Its default configuration uses:
@@ -13,6 +13,52 @@ negative-prompt CFG branch and deliberately has no `true_cfg_scale` option.
 The rollout and actor guidance values are intentionally different; they keep
 their existing `guidance_scale` config names because their locations already
 distinguish sampling from actor log-probability recomputation.
+
+## Quick start
+
+### Prerequisites
+
+Set up [Ascend](../../../docs/start/install_npu.md) on eight NPUs.
+[Convert the prompt splits](#prepare-prompts) and
+[download FLUX.1-dev and both HPSv2 checkpoints](#prepare-flux1-dev-and-hpsv2).
+Replace the paths below with local copies.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+export MODEL_NAME=/path/to/FLUX.1-dev
+export HPSV2_PRETRAINED_PATH=/path/to/open_clip_pytorch_model.bin
+export CUSTOM_REWARD_MODEL_PATH=/path/to/HPS_v2.1_compressed.pt
+TOTAL_TRAINING_STEPS=1 \
+EXPERIMENT_NAME=flux1_dev_fullparam_hpsv2_smoke \
+bash examples/dancegrpo_trainer/flux1/run_flux1_dev_dancegrpo_fullparam.sh \
+  trainer.resume_mode=disable trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+A successful smoke run reaches `training/global_step:1` and reports
+`critic/hpsv2_raw/mean`, `rollout_corr/logprob_abs_diff_mean`, `actor/loss`,
+and `timing_s/step`. This exercises rollout generation, HPSv2 scoring, Actor
+log-probability recomputation and update, and weight synchronization.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| Ascend NPU | FSDP | V0 | Full | 8 | Available | [FLUX.1-dev](https://github.com/verl-project/verl-omni/blob/main/examples/dancegrpo_trainer/flux1/run_flux1_dev_dancegrpo_fullparam.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| HPSv2 scoring | FLUX.1-dev | Available | The default CPU scorer needs both the OpenCLIP weights and the HPS checkpoint. |
+| V1 training | Ascend | Not verified | The supplied [full-parameter recipe](#run-with-hpsv2) uses the legacy diffusion trainer. |
 
 ## Prepare prompts
 

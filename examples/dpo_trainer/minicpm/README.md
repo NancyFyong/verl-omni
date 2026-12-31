@@ -1,12 +1,55 @@
 # MiniCPM Offline DPO
 
-Last updated: 10/20/2026
+Last updated: 12/27/2026
 
 This example trains MiniCPM multimodal understanding with offline DPO through
 `verl_omni.trainer.main_omni`.  It uses turn-based preference rows and keeps the
 training path simplex: vision/audio understanding modules and the AR language
 model can be trained, while audio generation modules such as talker, codec,
 TTS, audio decoder, and code2wav are excluded by default.
+
+## Quick start
+
+### Prerequisites
+
+Use four CUDA GPUs with the [omni dependencies](../../../docs/start/install.md).
+[Convert Omni-Preference](#data) into separate image and audio parquet
+splits under `$HOME/Omni-Preference/parquet_dpo`. This recipe trains
+`openbmb/MiniCPM-o-4_5` with FSDP2.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+DATA_DIR="$HOME/Omni-Preference/parquet_dpo" \
+bash examples/dpo_trainer/minicpm/run_minicpm_omni_preference_lora.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for a finite DPO loss on the first update. If the processor rejects
+a batch, check that it contains only images or only audio, never both.
+Offline DPO does not need a rollout server.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V0 | LoRA | 4 | Available | [Omni-Preference](https://github.com/verl-project/verl-omni/blob/main/examples/dpo_trainer/minicpm/run_minicpm_omni_preference_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Image and audio | MiniCPM-o | Available | Keep one modality per batch. See [supported batch kinds](#supported-batch-kinds) for the input layout. |
+| Online sampling | Offline DPO | N/A | Both responses are in the preference data; the trainer does not generate candidates. |
 
 ## Supported batch kinds
 

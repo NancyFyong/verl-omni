@@ -1,6 +1,6 @@
 # Qwen-Image-Edit-2511 FlowGRPO training
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This guide shows how to prepare an image-edit dataset and train
 [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511)
@@ -13,7 +13,52 @@ checkpoint must use that value in `model_index.json::_class_name`. The older
 For implementation details or support for another image-edit architecture, see
 [How to Integrate an Image-to-Image Diffusion Model](../../../docs/contributing/integrating_an_i2i_diffusion_model.md).
 
-## Prerequisites
+## Quick start
+
+### Prerequisites
+
+Use eight CUDA GPUs with the [standard installation](../../../docs/start/install.md).
+[Convert the edit pairs](#prepare-the-dataset) to `data/qwen_image_edit`
+in the repository. Each instruction needs one condition image. Make sure
+workers can download Qwen-Image-Edit-2511 and PickScore.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+WORKSPACE="$PWD" \
+bash examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that the first batch passes image-token validation and that
+PickScore returns a score for each edited image. If placeholder counts
+differ, inspect the `images` and `prompt` fields in the same row.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP | V1 sync | LoRA | 8 | Available | [Edit](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora_v1.sh) |
+| Ascend NPU | FSDP2 | V1 sync | LoRA | 16 | Available | [Edit](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora_v1_npu.sh) |
+| CUDA | FSDP | V0 | LoRA | 8 | Available | [Edit](https://github.com/verl-project/verl-omni/blob/main/examples/flowgrpo_trainer/qwen_image_edit/run_qwen_image_edit_lora.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Image conditioning | Edit-2511 | Available | Use one image per instruction. Preserve the image placeholders and order in each chat message. |
+| Native reward | Ascend V1 | Available | Check the PickScore device list when reducing the default 16-device pool. |
+
+## Installation
 
 The example reward is PickScore. Its model weights are downloaded from Hugging
 Face the first time the reward workers start.

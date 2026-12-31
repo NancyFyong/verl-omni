@@ -1,6 +1,6 @@
 # AWM Trainer
 
-Last updated: 12/18/2026
+Last updated: 12/27/2026
 
 This example post-trains `stabilityai/stable-diffusion-3.5-medium` with
 AWM (Advantage Weighted Matching, [paper](https://arxiv.org/abs/2509.25050))
@@ -8,6 +8,54 @@ on the OCR task, using `vllm-omni` rollout and `Qwen/Qwen2.5-VL-3B-Instruct`
 as the OCR reward model. It mirrors the
 [DGPO example](https://github.com/verl-project/verl-omni/blob/main/examples/dgpo_trainer/README.md); the SD3.5 rollout and training adapters in
 `verl_omni/pipelines/sd3_awm/` are thin subclasses of the DGPO ones.
+
+## Quick start
+
+### Prerequisites
+
+Use three CUDA GPUs (two for the actor and rollout, one for OCR scoring).
+Follow the [SD3.5 setup](../../docs/start/flowgrpo_quickstart.md) through
+model access and data preparation. The launcher reads `train.parquet` and
+`test.parquet` from `$OCR_WORKSPACE/data/ocr/sd3`. Set the root to the
+workspace used for conversion:
+
+```bash
+export OCR_WORKSPACE="${OCR_WORKSPACE:-${WORKSPACE:-$HOME}}"
+```
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Check that the first actor update reports finite `actor/dsm_loss` and
+`actor/old_dsm_loss`. This checks the AWM update, not held-out OCR accuracy.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 2 + 1 | Available | [OCR](https://github.com/verl-project/verl-omni/blob/main/examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums. Counts separated by `+` are distinct device pools.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Denoising loss | AWM | Available | Compare current and old-policy DSM losses on the same sampled transitions. |
+| Timestep selection | SD3.5 | Available | Use the same training range and count as DGPO when comparing objectives. |
+
+## AWM objective
 
 AWM is an online forward-process algorithm: rollouts stay on the deterministic
 ODE sampler (noise level 0), the actor re-noises the final clean latents at a few
@@ -51,7 +99,7 @@ python3 examples/flowgrpo_trainer/data_process/sd3_ocr.py \
   --output_dir $WORKSPACE/data/ocr/sd3
 ```
 
-## Run
+## AWM training
 
 ```bash
 bash examples/awm_trainer/sd35/run_sd35_medium_ocr_lora_v1.sh

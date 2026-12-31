@@ -1,6 +1,6 @@
 # TDM Trainer
 
-Last updated: 12/17/2026
+Last updated: 12/27/2026
 
 This example runs TDM (Trajectory Distribution Matching) few-step diffusion
 distillation on SD3.5-Medium with LoRA. TDM is reward-free and prompt-only:
@@ -8,6 +8,47 @@ the frozen base checkpoint is the teacher (all LoRA adapters disabled), while
 the student (`default`) and fake-score (`fake`) adapters are trained with
 independent optimizers. The student rollout is deterministic and produces the
 `K`-step trajectory states consumed by the TDM actor update.
+
+## Quick start
+
+### Prerequisites
+
+Use one CUDA GPU and follow the [SD3.5 setup](../../docs/start/flowgrpo_quickstart.md)
+through checkpoint access and prompt conversion. Set `OCR_WORKSPACE` to the
+root containing `data/ocr/sd3/{train,test}.parquet`, or supply `TDM_TRAIN_PATH`
+and `TDM_TEST_PATH` for another prompt set.
+
+### Run
+
+From the repository root, run one training step:
+
+```bash
+bash examples/tdm_trainer/sd35/run_sd35_medium_ocr_tdm.sh \
+  trainer.total_training_steps=1 trainer.resume_mode=disable \
+  trainer.val_before_train=false trainer.test_freq=-1 \
+  trainer.save_freq=-1 'trainer.logger=[console]'
+```
+
+### Verify
+
+Look for finite `tdm/loss` and `tdm/fake_score_loss` after one update.
+The default rollout uses four denoising steps per sample, not four optimizer steps.
+
+## Recipe support matrix
+
+| Platform | Training engine | Trainer | Tuning | Devices | Status | Entry point |
+| --- | --- | --- | --- | ---: | --- | --- |
+| CUDA | FSDP2 | V1 sync | LoRA | 1 | Available | [SD3.5 four-step student](https://github.com/verl-project/verl-omni/blob/main/examples/tdm_trainer/sd35/run_sd35_medium_ocr_tdm.sh) |
+
+**Available** means a launcher or implementation exists, not a verified hardware run.
+Device counts are defaults, not minimums.
+
+## Feature support matrix
+
+| Feature | Scope | Status | Evidence or limitation |
+| --- | --- | --- | --- |
+| Auxiliary optimizer | Fake-score adapter | Available | The fake adapter has separate optimizer state. Keep the auxiliary files when resuming. |
+| Reward scoring | TDM | N/A | The frozen teacher and fake-score adapter supply the training signal; no OCR judge is needed. |
 
 ## Recipe
 
@@ -35,7 +76,7 @@ weighting.
 - `data.train_batch_size` equals `actor_rollout_ref.actor.ppo_mini_batch_size`
   and `ppo_epochs=1`, so each global step performs one TDM actor update.
 
-## Run
+## Longer runs
 
 ```bash
 OCR_WORKSPACE=/path/to/workspace \
