@@ -190,37 +190,57 @@ def _parse_reference_groups(value: Any) -> list[dict[str, Any]] | None:
     raise ValueError(f"Unsupported reference_groups type: {type(value).__name__}.")
 
 
-def canonicalize_ref_spec(row: Mapping[str, Any]) -> tuple[str, str]:
+def _resolve_media_items(items: list[Any], media_root: Path | None) -> list[Any]:
+    if media_root is None:
+        return items
+    resolved: list[Any] = []
+    for item in items:
+        if isinstance(item, str) and item and not os.path.isabs(item):
+            resolved.append(str(media_root / item))
+        else:
+            resolved.append(item)
+    return resolved
+
+
+def canonicalize_ref_spec(row: Mapping[str, Any], *, media_root: Path | None = None) -> tuple[str, str]:
     """Extract canonical JSON ``(ref_spec, ref_digest)`` from a dataset row; empty strings for T2VA."""
     existing_spec = row.get("ref_spec")
     if isinstance(existing_spec, str) and existing_spec.strip():
         payload = json.loads(existing_spec)
         if not isinstance(payload, dict):
             raise ValueError("ref_spec JSON must decode to a dict.")
-        images = _as_media_list(payload.get("images"))
-        videos = _as_media_list(payload.get("videos"))
-        audios = _as_media_list(payload.get("audios"))
+        raw_images = _as_media_list(payload.get("images"))
+        raw_videos = _as_media_list(payload.get("videos"))
+        raw_audios = _as_media_list(payload.get("audios"))
         ref_groups = _parse_reference_groups(payload.get("reference_groups"))
     else:
-        images = _as_media_list(row.get("images"))
-        videos = _as_media_list(row.get("videos"))
-        audios = _as_media_list(row.get("audios"))
+        raw_images = _as_media_list(row.get("images"))
+        raw_videos = _as_media_list(row.get("videos"))
+        raw_audios = _as_media_list(row.get("audios"))
         ref_groups = _parse_reference_groups(row.get("reference_groups"))
 
-    if not (images or videos or audios):
+    if not (raw_images or raw_videos or raw_audios):
         if str(row.get("modality_mode", "") or "").strip().lower() == "r2v":
             raise ValueError(f"Row marked modality_mode='r2v' has empty images/videos/audios: uid={row.get('uid')!r}")
         return "", ""
 
+    portable_obj = {
+        "images": raw_images,
+        "videos": raw_videos,
+        "audios": raw_audios,
+        "reference_groups": ref_groups,
+    }
+    portable_json = json.dumps(portable_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    explicit_digest = str(row.get("ref_digest", "") or "").strip()
+    digest = explicit_digest if explicit_digest else hashlib.sha256(portable_json.encode("utf-8")).hexdigest()
+
     spec_obj = {
-        "images": images,
-        "videos": videos,
-        "audios": audios,
+        "images": _resolve_media_items(raw_images, media_root),
+        "videos": _resolve_media_items(raw_videos, media_root),
+        "audios": _resolve_media_items(raw_audios, media_root),
         "reference_groups": ref_groups,
     }
     spec_json = json.dumps(spec_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    explicit_digest = str(row.get("ref_digest", "") or "").strip()
-    digest = explicit_digest if explicit_digest else hashlib.sha256(spec_json.encode("utf-8")).hexdigest()
     return spec_json, digest
 
 
@@ -246,6 +266,8 @@ class Magi2RawPromptDataset(Dataset):
         prompt_key = _cfg_get(config, "prompt_key", None)
         self.emit_sample_clip_geometry = bool(_cfg_get(config, "emit_sample_clip_geometry", False))
         r2v_files = _cfg_get(config, "r2v_train_files", None) or _cfg_get(config, "r2v_files", None)
+        raw_media_root = _cfg_get(config, "r2v_media_root", None)
+        media_root = Path(os.path.expanduser(str(raw_media_root))).resolve() if raw_media_root else None
 
         all_paths = _expand_input_paths(data_files)
         if r2v_files:
@@ -258,7 +280,7 @@ class Magi2RawPromptDataset(Dataset):
             for row in _read_rows_from_file(path):
                 prompt = _extract_prompt(row, prompt_key)
                 uid = _extract_uid(row, len(records))
-                ref_spec, ref_digest = canonicalize_ref_spec(row)
+                ref_spec, ref_digest = canonicalize_ref_spec(row, media_root=media_root)
                 modality_mode = "r2v" if ref_spec else "t2va"
                 entry: dict[str, Any] = {
                     "raw_prompt": prompt,
@@ -767,22 +789,44 @@ class Magi2ReferenceVAEEncoder:
                 node_src_rank=node_src_rank,
                 is_node_encoder_owner=False,
             )
-        from vllm_omni.diffusion.models.magi2.ear_vae import EARVAE
+        from vllm_omni.diffusion.models.lance.wan_vae import LanceWanVAE
+        from vllm_omni.diffusion.models.magi2.ear_vae import Magi2EarVAE
         from vllm_omni.diffusion.models.magi2.pipeline import _use_reference_latent_scale
-        from vllm_omni.diffusion.models.magi2.vae_parallel import load_wan_vae
 
         root = Path(model_root).expanduser().resolve()
-        wan_ckpt = root / "vae" / "Wan2.2_VAE.pth"
-        ear_dir = root / "ear_vae"
-        if not wan_ckpt.is_file():
-            raise FileNotFoundError(f"MAGI-2 R2V requires Wan2.2 VAE checkpoint at {wan_ckpt}.")
-        if not ear_dir.is_dir():
-            raise FileNotFoundError(f"MAGI-2 R2V requires EAR VAE directory at {ear_dir}.")
+        wan_candidates = (root / "vae" / "Wan2.2_VAE.pth", root.parent / "vae" / "Wan2.2_VAE.pth")
+        wan_ckpt = next((c for c in wan_candidates if c.is_file()), None)
+        ear_dir = next((p for p in (root / "ear_vae", root.parent / "ear_vae") if p.is_dir()), None)
+        stats_path = next(
+            (
+                p
+                for p in (
+                    root / "audio_latent_stats.safetensors",
+                    root / "base" / "audio_latent_stats.safetensors",
+                    root.parent / "base" / "audio_latent_stats.safetensors",
+                )
+                if p.is_file()
+            ),
+            None,
+        )
+        if wan_ckpt is None:
+            raise FileNotFoundError(f"MAGI-2 R2V requires Wan2.2 VAE checkpoint under {root} or {root.parent}.")
+        if ear_dir is None:
+            raise FileNotFoundError(f"MAGI-2 R2V requires EAR VAE directory under {root} or {root.parent}.")
+        if stats_path is None:
+            raise FileNotFoundError(
+                f"MAGI-2 R2V requires audio_latent_stats.safetensors under {root} or {root.parent}."
+            )
 
-        image_vae = load_wan_vae(str(wan_ckpt), device=str(device))
+        image_vae = LanceWanVAE(str(wan_ckpt), dtype=torch.float32, device="cpu")
         _use_reference_latent_scale(image_vae)
+        image_vae.retain_encoder_only()
         image_vae.eval().requires_grad_(False)
-        audio_vae = EARVAE.from_pretrained(str(ear_dir), device=str(device))
+        if str(device) != "cpu":
+            image_vae.to(device)
+
+        audio_vae = Magi2EarVAE(ear_dir, stats_path, device=device)
+        audio_vae.retain_encoder_only()
         audio_vae.eval().requires_grad_(False)
         return cls(
             image_vae=image_vae,
@@ -831,9 +875,10 @@ class Magi2ReferenceVAEEncoder:
                     self.image_vae.to(dev)
                     moved = True
                 try:
+                    vae_dev = next(self.image_vae.parameters()).device if isinstance(self.image_vae, nn.Module) else dev
                     for img in images:
                         frames = prepare_reference_image(img)
-                        pixels = torch.as_tensor(frames, device=dev).permute(3, 0, 1, 2).unsqueeze(0)
+                        pixels = torch.as_tensor(frames, device=vae_dev).permute(3, 0, 1, 2).unsqueeze(0)
                         pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
                         lat = self.image_vae.encode_video(pixels, use_sample=False)[0].detach().clone().float()
                         if not torch.isfinite(lat).all():
@@ -841,7 +886,7 @@ class Magi2ReferenceVAEEncoder:
                         ref_images.append(lat)
                     for vid in videos:
                         frames = prepare_reference_video(vid)
-                        pixels = torch.as_tensor(frames, device=dev).permute(3, 0, 1, 2).unsqueeze(0)
+                        pixels = torch.as_tensor(frames, device=vae_dev).permute(3, 0, 1, 2).unsqueeze(0)
                         pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
                         lat = self.image_vae.encode_video(pixels, use_sample=False)[0].detach().clone().float()
                         if not torch.isfinite(lat).all():
@@ -1124,9 +1169,11 @@ def resolve_batch_conditions(
 ) -> tuple[torch.Tensor, torch.Tensor | None, list[Magi2References | None], list[str]]:
     """Resolve text embeddings plus optional per-sample R2V ``Magi2References`` and digests.
 
-    Zero-overhead off-path for T2VA-only batches: when no sample carries a non-empty
-    ``ref_spec`` or pre-supplied ``ref_latents``, delegates directly to
-    :func:`resolve_batch_prompt_embeds` without initializing reference VAEs.
+    Zero-overhead off-path for T2VA-only nodes/batches: when no rank sharing a
+    ``node_local_group`` carries a non-empty ``ref_spec``, reference VAEs are never
+    initialized or invoked. When mixed T2VA/R2V ranks share ``node_local_group``,
+    all ranks in that node participate synchronously in the node-local VAE collective
+    so no rank can deadlock.
     """
     pre_refs = _extract_non_tensor_list(micro_batch, "ref_latents")
     raw_specs = _extract_non_tensor_list(micro_batch, "ref_spec")
@@ -1135,77 +1182,93 @@ def resolve_batch_conditions(
     has_spec = raw_specs is not None and any(isinstance(s, str) and s.strip() for s in raw_specs)
     has_pre_refs = pre_refs is not None and any(r is not None for r in pre_refs)
 
-    if not has_spec and not has_pre_refs:
-        embeds, mask = resolve_batch_prompt_embeds(engine, micro_batch, device)
-        bsz = int(embeds.shape[0])
-        return embeds, mask, [None] * bsz, [""] * bsz
-
-    if has_pre_refs and not has_spec:
-        embeds, mask = resolve_batch_prompt_embeds(engine, micro_batch, device)
-        bsz = int(embeds.shape[0])
-        refs_list = [r.to(device) if isinstance(r, Magi2References) else None for r in pre_refs[:bsz]]
-        digests = [str(d) for d in raw_digests[:bsz]] if raw_digests is not None else [""] * bsz
-        return embeds, mask, refs_list, digests
-
-    # Parse R2V specs and build ordered reference groups for joint Qwen + VAE encoding.
-    assert raw_specs is not None
     parsed_specs: list[tuple[str, dict[str, Any] | None]] = []
     groups_list: list[list[dict[str, Any]] | None] = []
     digests_out: list[str] = []
 
-    build_groups_fn = None
-    for idx, raw_s in enumerate(raw_specs):
-        s = str(raw_s).strip() if raw_s is not None else ""
-        if not s:
-            parsed_specs.append(("", None))
-            groups_list.append(None)
-            digests_out.append("")
-            continue
-        spec_obj = json.loads(s)
-        digest = (
-            str(raw_digests[idx]).strip()
-            if (raw_digests is not None and idx < len(raw_digests) and str(raw_digests[idx]).strip())
-            else hashlib.sha256(s.encode("utf-8")).hexdigest()
-        )
-        parsed_specs.append((digest, spec_obj))
-        digests_out.append(digest)
+    if has_spec:
+        assert raw_specs is not None
         override_cfg = getattr(engine.model_config, "override_config", None) or {}
-        if isinstance(override_cfg, Mapping) and override_cfg.get("ref_vae_encoder") is not None:
-            # Lightweight CPU test encoders pass structured groups directly without filesystem ffmpeg probes.
-            groups_list.append(spec_obj.get("reference_groups") or [spec_obj])
-        else:
-            if build_groups_fn is None:
-                from vllm_omni.diffusion.models.magi2.references import build_reference_groups
-
-                build_groups_fn = build_reference_groups
-            groups_list.append(
-                build_groups_fn(
-                    spec_obj.get("images") or [],
-                    spec_obj.get("videos") or [],
-                    spec_obj.get("audios") or [],
-                    spec_obj.get("reference_groups"),
-                )
+        use_custom_vae = isinstance(override_cfg, Mapping) and override_cfg.get("ref_vae_encoder") is not None
+        build_groups_fn = None
+        for idx, raw_s in enumerate(raw_specs):
+            s = str(raw_s).strip() if raw_s is not None else ""
+            if not s:
+                parsed_specs.append(("", None))
+                groups_list.append(None)
+                digests_out.append("")
+                continue
+            spec_obj = json.loads(s)
+            digest = (
+                str(raw_digests[idx]).strip()
+                if (raw_digests is not None and idx < len(raw_digests) and str(raw_digests[idx]).strip())
+                else hashlib.sha256(s.encode("utf-8")).hexdigest()
             )
+            parsed_specs.append((digest, spec_obj))
+            digests_out.append(digest)
+            if use_custom_vae:
+                # Lightweight CPU test encoders pass structured groups directly without filesystem ffmpeg probes.
+                groups_list.append(spec_obj.get("reference_groups") or [spec_obj])
+            else:
+                if build_groups_fn is None:
+                    from vllm_omni.diffusion.models.magi2.references import build_reference_groups
+
+                    build_groups_fn = build_reference_groups
+                groups_list.append(
+                    build_groups_fn(
+                        spec_obj.get("images") or [],
+                        spec_obj.get("videos") or [],
+                        spec_obj.get("audios") or [],
+                        spec_obj.get("reference_groups"),
+                    )
+                )
 
     prompt_embeds, prompt_mask = engine._prepare_prompt_tensor(
         tu.get(micro_batch, "prompt_embeds"),
         tu.get(micro_batch, "prompt_embeds_mask"),
         "prompt_embeds",
     )
+    te_encoder = None
     if prompt_embeds is not None:
         embeds = prompt_embeds.to(device=device)
         mask = prompt_mask.to(device=device) if prompt_mask is not None else None
     else:
         raw_prompts = _extract_raw_prompts_from_batch(micro_batch)
         if not raw_prompts:
-            raise KeyError("MAGI-2 R2V micro-batch requires 'raw_prompt' (or pre-supplied 'prompt_embeds').")
-        encoder = get_or_init_magi2_text_encoder(engine, device)
-        embeds, mask = encoder.encode_batch(raw_prompts, device=device, groups_list=groups_list, digests=digests_out)
+            raise KeyError("MAGI-2 micro-batch requires 'raw_prompt' (or pre-supplied 'prompt_embeds').")
+        te_encoder = get_or_init_magi2_text_encoder(engine, device)
+        if has_spec:
+            embeds, mask = te_encoder.encode_batch(
+                raw_prompts, device=device, groups_list=groups_list, digests=digests_out
+            )
+        else:
+            embeds, mask = te_encoder.encode_batch(raw_prompts, device=device)
+
+    bsz = int(embeds.shape[0])
+    if not parsed_specs:
+        parsed_specs = [("", None)] * bsz
+        digests_out = [str(d) for d in raw_digests[:bsz]] if raw_digests is not None else [""] * bsz
+
+    local_needs_vae = bool(has_spec and not has_pre_refs)
+    node_needs_vae = local_needs_vae
+    node_group = getattr(te_encoder, "_node_local_group", None)
+    if node_group is None:
+        existing_te = getattr(engine, "_magi2_text_encoder", None)
+        node_group = getattr(existing_te, "_node_local_group", None)
+    if node_group is not None:
+        import torch.distributed as dist
+
+        world_local = dist.get_world_size(node_group)
+        flags: list[bool] = [False] * world_local
+        dist.all_gather_object(flags, local_needs_vae, group=node_group)
+        node_needs_vae = any(flags)
 
     if has_pre_refs:
-        refs_list = [r.to(device) if isinstance(r, Magi2References) else None for r in pre_refs]
-    else:
+        refs_list = [r.to(device) if isinstance(r, Magi2References) else None for r in pre_refs[:bsz]]
+    elif node_needs_vae:
         vae_enc = get_or_init_magi2_ref_vae_encoder(engine, device)
         refs_list = vae_enc.encode_batch(parsed_specs, device=device)
+    else:
+        refs_list = [None] * bsz
 
     return embeds, mask, refs_list, digests_out

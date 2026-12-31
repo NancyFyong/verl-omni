@@ -534,3 +534,125 @@ def test_section7_recovery_checkpoint_sentinel_and_resume_precedence(tmp_path: P
     trainer._load_checkpoint()
     assert trainer.global_steps == 137
     assert loaded_calls[-1].endswith(os.path.join("recovery_step_137", "actor"))
+def _gloo_mixed_t2va_r2v_worker(rank: int, world_size: int, init_file: str, out_path: str) -> None:
+    import numpy as np
+    import torch.distributed as dist
+
+    dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    try:
+        from tensordict import TensorDict
+
+        from verl_omni.pipelines.magi2_dmd2.raw_prompt import (
+            Magi2OnlineTextEncoder,
+            Magi2ReferenceVAEEncoder,
+            resolve_batch_conditions,
+        )
+        from verl_omni.pipelines.magi2_dmd2.sequence import Magi2References
+
+        node_group = dist.new_group(ranks=list(range(world_size)))
+        is_owner = rank == 0
+
+        class _NodeTextEnc:
+            def encode(self, prompt: str, groups=None):
+                base = float(len(prompt)) + (100.0 if groups else 0.0)
+                return torch.full((1, 4, 8), base, dtype=torch.bfloat16)
+
+        def _custom_vae(spec_obj, dev):
+            n_img = len(spec_obj.get("images") or [])
+            return Magi2References(images=[torch.full((4, 1, 2, 2), float(n_img + 1), device=dev)])
+
+        class _DummyEngine:
+            def __init__(self):
+                self.model_config = SimpleNamespace(override_config={"ref_vae_encoder": _custom_vae})
+                self._magi2_text_encoder = Magi2OnlineTextEncoder(
+                    _NodeTextEnc() if is_owner else None,
+                    dtype=torch.bfloat16,
+                    node_local_group=node_group,
+                    node_src_rank=0,
+                    is_node_encoder_owner=is_owner,
+                )
+                self._magi2_ref_vae_encoder = Magi2ReferenceVAEEncoder(
+                    custom_encoder=_custom_vae if is_owner else None,
+                    node_local_group=node_group,
+                    node_src_rank=0,
+                    is_node_encoder_owner=is_owner,
+                )
+
+            def _prepare_prompt_tensor(self, emb, mask, name):
+                del name
+                return emb, mask
+
+        engine = _DummyEngine()
+        if rank == 0:
+            # Rank 0 receives a pure T2VA sample (no ref_spec).
+            mb = TensorDict(
+                {
+                    "sample_index": torch.tensor([0]),
+                    "raw_prompt": np.array(["plain t2va prompt"], dtype=object),
+                    "ref_spec": np.array([""], dtype=object),
+                    "ref_digest": np.array([""], dtype=object),
+                },
+                batch_size=[1],
+            )
+        else:
+            # Rank 1 on the SAME node receives an R2V sample.
+            spec = json.dumps({"images": ["fake.jpg"], "videos": [], "audios": [], "reference_groups": [{"image": 0}]})
+            mb = TensorDict(
+                {
+                    "sample_index": torch.tensor([1]),
+                    "raw_prompt": np.array(["r2v prompt"], dtype=object),
+                    "ref_spec": np.array([spec], dtype=object),
+                    "ref_digest": np.array(["dig_r1"], dtype=object),
+                },
+                batch_size=[1],
+            )
+
+        embeds, mask, refs_list, digests = resolve_batch_conditions(engine, mb, torch.device("cpu"))
+        result = {
+            "rank": rank,
+            "embed_val": float(embeds[0, 0, 0].item()),
+            "has_ref": refs_list[0] is not None,
+            "ref_val": float(refs_list[0].images[0].mean().item()) if refs_list[0] is not None else 0.0,
+            "digest": digests[0],
+        }
+        Path(f"{out_path}.{rank}.json").write_text(json.dumps(result), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_mixed_t2va_r2v_node_local_group_no_deadlock(tmp_path: Path) -> None:
+    import torch.multiprocessing as mp
+
+    init_file = str(tmp_path / "gloo_init")
+    out_prefix = str(tmp_path / "rank_out")
+    mp.spawn(_gloo_mixed_t2va_r2v_worker, args=(2, init_file, out_prefix), nprocs=2, join=True)
+
+    r0 = json.loads(Path(f"{out_prefix}.0.json").read_text(encoding="utf-8"))
+    r1 = json.loads(Path(f"{out_prefix}.1.json").read_text(encoding="utf-8"))
+    assert r0["has_ref"] is False and r0["digest"] == ""
+    assert r1["has_ref"] is True and r1["digest"] == "dig_r1" and abs(r1["ref_val"] - 2.0) < 1e-5
+    assert r1["embed_val"] >= 100.0 and r0["embed_val"] < 100.0
+
+
+def test_r2v_media_root_portable_digest(tmp_path: Path) -> None:
+    from verl_omni.pipelines.magi2_dmd2.raw_prompt import Magi2RawPromptDataset
+
+    jpath = tmp_path / "r2v.jsonl"
+    row = {
+        "uid": "r2v_portable_1",
+        "encoded_input_text": "figure_1 waves",
+        "images": ["sources/ref10k_nc/images/aa/test.jpg"],
+        "videos": [],
+        "audios": [],
+        "reference_groups": [{"image": 0}],
+    }
+    jpath.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    ds_a = Magi2RawPromptDataset(
+        [str(jpath)], config={"prompt_key": "encoded_input_text", "r2v_media_root": "/cluster_a/r2v"}
+    )
+    ds_b = Magi2RawPromptDataset(
+        [str(jpath)], config={"prompt_key": "encoded_input_text", "r2v_media_root": "/cluster_b/r2v"}
+    )
+    assert ds_a[0]["ref_digest"] == ds_b[0]["ref_digest"]
+    assert json.loads(ds_a[0]["ref_spec"])["images"] == ["/cluster_a/r2v/sources/ref10k_nc/images/aa/test.jpg"]
+    assert json.loads(ds_b[0]["ref_spec"])["images"] == ["/cluster_b/r2v/sources/ref10k_nc/images/aa/test.jpg"]
