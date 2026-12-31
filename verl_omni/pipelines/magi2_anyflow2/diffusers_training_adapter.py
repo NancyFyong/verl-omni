@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 from typing import Optional
 
 import torch
@@ -105,9 +106,10 @@ class Magi2AnyFlow2(DiffusionModelBase):
         index_path = resolve_magi2_index_path(local_path)
         architecture = resolve_magi2_architecture(model_config)
         override_cfg = getattr(model_config, "override_config", None) or {}
-        num_basis = int(override_cfg.get("anyflow_num_basis", 128)) if isinstance(override_cfg, dict) else 128
-        readout_rank = int(getattr(model_config, "lora_rank", 32) or 32)
-        readout_alpha = float(getattr(model_config, "lora_alpha", 64) or 64.0)
+        is_override_map = isinstance(override_cfg, Mapping)
+        num_basis = int(override_cfg.get("anyflow_num_basis", 128)) if is_override_map else 128
+        readout_rank = int(override_cfg.get("anyflow_readout_rank", 32)) if is_override_map else 32
+        readout_alpha = float(override_cfg.get("anyflow_readout_alpha", 64.0)) if is_override_map else 64.0
         adapters = tuple(
             getattr(model_config, "policy_state_adapters", ("default", "fake", "ema")) or ("default", "fake", "ema")
         )

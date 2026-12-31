@@ -28,7 +28,7 @@ from verl.workers.engine.utils import prepare_micro_batches
 
 from verl_omni.trainer.diffusion.distillation.utils import standard_cfg, velocity_to_x0
 
-from .raw_prompt import resolve_batch_prompt_embeds
+from .raw_prompt import resolve_batch_conditions
 from .sampler import Magi2EulerSchedule, sample_noise, sample_score_timesteps
 from .sequence import Magi2GenerationConfig, Magi2Sequence, resolve_clip_geometry
 
@@ -247,8 +247,8 @@ def _prepare_microbatch(
     device: torch.device,
     allow_sample_clip_override: bool,
 ) -> list[dict[str, Any]]:
-    # Encode raw prompts once per microbatch (reused by critic, student, and teacher without re-encoding).
-    prompt_embeds, prompt_mask = resolve_batch_prompt_embeds(engine, micro_batch, device)
+    # Encode raw prompts + optional R2V refs once per microbatch (shared by critic, student, teacher).
+    prompt_embeds, prompt_mask, refs_list, ref_digests = resolve_batch_conditions(engine, micro_batch, device)
     neg_embeds, neg_mask = engine._prepare_prompt_tensor(
         tu.get(micro_batch, "negative_prompt_embeds"),
         tu.get(micro_batch, "negative_prompt_embeds_mask"),
@@ -271,12 +271,15 @@ def _prepare_microbatch(
                 gen_cfg,
                 allow_sample_clip_override=allow_sample_clip_override,
             )
-            seq = Magi2Sequence(gen_cfg, grid=grid, audio_len=audio_len, text=text, device=device)
+            sample_refs = refs_list[sample_idx]
+            seq = Magi2Sequence(gen_cfg, grid=grid, audio_len=audio_len, text=text, refs=sample_refs, device=device)
 
             neg_seq = None
             if guidance_scale != 1.0 and neg_embeds is not None:
                 neg_text = _extract_valid_text(neg_embeds, neg_mask, sample_idx).to(device=device)
-                neg_seq = Magi2Sequence(gen_cfg, grid=grid, audio_len=audio_len, text=neg_text, device=device)
+                neg_seq = Magi2Sequence(
+                    gen_cfg, grid=grid, audio_len=audio_len, text=neg_text, refs=sample_refs, device=device
+                )
 
             critic_seed = _derive_seed(seed_base, "critic_rollout", rank, update_index, micro_idx, sample_idx)
             step_seed = _derive_seed(seed_base, "k_idx", update_index, micro_idx, sample_idx)
@@ -306,6 +309,8 @@ def _prepare_microbatch(
                     "x0_det_v": velocity_to_x0(cur_v, v_last_v, t_k_v),
                     "x0_det_a": velocity_to_x0(cur_a, v_last_a, t_k_a),
                     "sample_idx": sample_idx,
+                    "is_r2v": bool(sample_refs is not None and sample_refs.has_refs),
+                    "ref_digest": ref_digests[sample_idx],
                 }
             )
     return prepared
@@ -624,11 +629,16 @@ def run_actor_update(
     if rank == 0:
         print(
             f"[DMD2] update={cfg['update_index']} prepare_mb done in {_time.perf_counter() - _t_prep0:.1f}s "
-            f"hbm_alloc={torch.cuda.memory_allocated(device)/1024**3:.1f}GiB peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
+            f"hbm_alloc={torch.cuda.memory_allocated(device) / 1024**3:.1f}GiB "
+            f"peak={torch.cuda.max_memory_allocated(device) / 1024**3:.1f}GiB",
             flush=True,
         )
     total_samples = sum(len(samples) for samples in prepared_per_mb)
     metrics: dict[str, list[float]] = defaultdict(list)
+    r2v_samples = sum(1 for samples in prepared_per_mb for s in samples if s.get("is_r2v"))
+    if r2v_samples:
+        metrics["r2v/batch_r2v_samples"].append(float(r2v_samples))
+        metrics["r2v/batch_t2va_samples"].append(float(total_samples - r2v_samples))
 
     for fake_step in range(cfg["fake_update_ratio"]):
         _t_f0 = _time.perf_counter()

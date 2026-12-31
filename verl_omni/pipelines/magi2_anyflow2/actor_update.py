@@ -32,9 +32,14 @@ from torch.distributed.tensor import DTensor
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import prepare_micro_batches
 
-from verl_omni.pipelines.magi2_dmd2.raw_prompt import resolve_batch_prompt_embeds
+from verl_omni.pipelines.magi2_dmd2.raw_prompt import resolve_batch_conditions
 from verl_omni.pipelines.magi2_dmd2.sampler import sample_noise
-from verl_omni.pipelines.magi2_dmd2.sequence import Magi2GenerationConfig, Magi2Sequence, resolve_clip_geometry
+from verl_omni.pipelines.magi2_dmd2.sequence import (
+    Magi2GenerationConfig,
+    Magi2References,
+    Magi2Sequence,
+    resolve_clip_geometry,
+)
 
 from .dtr import DTRInterval
 from .readout import RAW_GRID, SHIFTS
@@ -199,9 +204,11 @@ class AnyFlowCarrySlot:
     next_step: int  # 0..3
     uid: str
     raw_prompt: str
+    refs: Magi2References | None = None
+    ref_digest: str = ""
 
     def to_cpu_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "video_rows": self.video_rows.detach().cpu().contiguous(),
             "audio_rows": self.audio_rows.detach().cpu().contiguous(),
             "text": self.text.detach().cpu().contiguous(),
@@ -210,7 +217,11 @@ class AnyFlowCarrySlot:
             "next_step": int(self.next_step),
             "uid": str(self.uid),
             "raw_prompt": str(self.raw_prompt),
+            "ref_digest": str(self.ref_digest),
         }
+        if self.refs is not None and self.refs.has_refs:
+            out["refs"] = self.refs.to_cpu_dict()
+        return out
 
     @classmethod
     def from_cpu_dict(cls, payload: dict[str, Any], device: torch.device) -> AnyFlowCarrySlot:
@@ -223,6 +234,8 @@ class AnyFlowCarrySlot:
             next_step=int(payload["next_step"]),
             uid=str(payload["uid"]),
             raw_prompt=str(payload["raw_prompt"]),
+            refs=Magi2References.from_cpu_dict(payload.get("refs"), device),
+            ref_digest=str(payload.get("ref_digest", "")),
         )
 
 
@@ -469,6 +482,8 @@ def _init_slot(
     raw_prompt: str,
     rng: torch.Generator,
     device: torch.device,
+    refs: Magi2References | None = None,
+    ref_digest: str = "",
 ) -> AnyFlowCarrySlot:
     seed = int(torch.randint(0, (1 << 62), (1,), generator=rng).item())
     n_v = math.prod(grid)
@@ -487,6 +502,8 @@ def _init_slot(
         next_step=0,
         uid=uid,
         raw_prompt=raw_prompt,
+        refs=refs.to(device) if (refs is not None and refs.has_refs) else None,
+        ref_digest=str(ref_digest),
     )
 
 
@@ -540,7 +557,11 @@ def run_actor_update(
             if s_slot is None or s_slot.next_step == 0 or f_slot is None or f_slot.next_step == 0:
                 need_encode = True
                 break
-        prompt_embeds, prompt_mask = resolve_batch_prompt_embeds(engine, mb, device) if need_encode else (None, None)
+        if need_encode:
+            prompt_embeds, prompt_mask, refs_list, ref_digests = resolve_batch_conditions(engine, mb, device)
+        else:
+            bsz_mb = int(mb.batch_size[0])
+            prompt_embeds, prompt_mask, refs_list, ref_digests = None, None, [None] * bsz_mb, [""] * bsz_mb
 
         for sample_idx in range(int(mb.batch_size[0])):
             grid, audio_len = _sample_geometry(
@@ -551,6 +572,8 @@ def run_actor_update(
                 if prompt_embeds is not None
                 else None
             )
+            refs_for_new = refs_list[sample_idx]
+            digest_for_new = ref_digests[sample_idx]
             fake_prompt_pool.append(
                 {
                     "lane": lane_id,
@@ -559,6 +582,8 @@ def run_actor_update(
                     "audio_len": audio_len,
                     "uid": uids[sample_idx],
                     "raw_prompt": raw_prompts[sample_idx],
+                    "refs": refs_for_new,
+                    "ref_digest": digest_for_new,
                 }
             )
             slot = next_student_slots.get(lane_id)
@@ -575,6 +600,8 @@ def run_actor_update(
                     raw_prompt=raw_prompts[sample_idx],
                     rng=student_rng,
                     device=device,
+                    refs=refs_for_new,
+                    ref_digest=digest_for_new,
                 )
                 student_starts += 1
             lane_items.append((lane_id, slot))
@@ -586,7 +613,9 @@ def run_actor_update(
     dtr_iter_arg = 200 if dm_active else 0
 
     for lid, slot in lane_items:
-        seq = Magi2Sequence(gen_cfg, grid=slot.grid, audio_len=slot.audio_len, text=slot.text, device=device)
+        seq = Magi2Sequence(
+            gen_cfg, grid=slot.grid, audio_len=slot.audio_len, text=slot.text, refs=slot.refs, device=device
+        )
         q = _sample_interior_raw(slot.next_step, student_rng, grid_restricted=cfg["grid_restricted"])
         valid = (
             torch.ones(seq.video_rows, dtype=torch.bool, device=device),
@@ -645,6 +674,8 @@ def run_actor_update(
             next_step=next_step,
             uid=slot.uid,
             raw_prompt=slot.raw_prompt,
+            refs=slot.refs,
+            ref_digest=slot.ref_digest,
         )
 
     # Restore default adapter active for engine.optimizer_step() and stage commit for after_optimizer_step.
@@ -717,10 +748,14 @@ def after_optimizer_step(engine: Any, data: TensorDict) -> dict[str, list[float]
                 raw_prompt=src["raw_prompt"],
                 rng=fake_rng,
                 device=device,
+                refs=src.get("refs"),
+                ref_digest=src.get("ref_digest", ""),
             )
             fake_starts += 1
 
-        seq = Magi2Sequence(gen_cfg, grid=slot.grid, audio_len=slot.audio_len, text=slot.text, device=device)
+        seq = Magi2Sequence(
+            gen_cfg, grid=slot.grid, audio_len=slot.audio_len, text=slot.text, refs=slot.refs, device=device
+        )
         q = _sample_interior_raw(slot.next_step, fake_rng, grid_restricted=cfg["grid_restricted"])
         tau = _sample_interior_raw(slot.next_step, fake_rng, grid_restricted=cfg["grid_restricted"])
         noise_seed = int(torch.randint(0, (1 << 62), (1,), generator=fake_rng).item())
@@ -758,6 +793,8 @@ def after_optimizer_step(engine: Any, data: TensorDict) -> dict[str, list[float]
             next_step=next_step,
             uid=slot.uid,
             raw_prompt=slot.raw_prompt,
+            refs=slot.refs,
+            ref_digest=slot.ref_digest,
         )
 
     fake_grad_norm = float(engine.aux_optimizer_step("fake", cfg["max_grad_norm"]))

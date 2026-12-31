@@ -14,20 +14,24 @@
 """Clip geometry and differentiable single-stream sequence packing for MAGI-2.
 
 Targets :class:`verl_omni.models.magi2.transformer.Magi2ForTraining` using the
-released ``sand-ai/MAGI-2`` layout ``[video, audio, text, pad]`` with unpadded
-text rows matching ``order.counts[2]`` and out-of-place tensor ops so autograd
-flows cleanly through both video ``[C_v, T, H, W]`` and audio ``[A, C_a]``.
+released ``sand-ai/MAGI-2`` layout ``[video, audio, text, ref_audios, ref_images,
+ref_videos, pad]`` with unpadded text rows matching ``order.counts[2]`` and
+out-of-place tensor ops so autograd flows cleanly through generated video
+``[C_v, T, H, W]`` and audio ``[A, C_a]`` while static reference rows remain
+untouched at ``t=0``.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
+REFERENCE_VIDEO_FPS = 12.5
 
 MAGI2_SIZES_BY_RESOLUTION: dict[str, dict[str, tuple[int, int]]] = {
     "540p": {
@@ -51,9 +55,11 @@ MAGI2_SIZES_BY_RESOLUTION: dict[str, dict[str, tuple[int, int]]] = {
 __all__ = [
     "AUDIO",
     "MAGI2_SIZES_BY_RESOLUTION",
+    "REFERENCE_VIDEO_FPS",
     "TEXT",
     "VIDEO",
     "Magi2GenerationConfig",
+    "Magi2References",
     "Magi2Sequence",
     "get_coords",
     "resolve_clip_geometry",
@@ -61,6 +67,66 @@ __all__ = [
     "to_4axis",
     "tokens",
 ]
+
+
+@dataclass
+class Magi2References:
+    """Reference latents for one R2V sample, matching vLLM-Omni ``data_proxy.Magi2References``.
+
+    ``audio_parents[k]`` is the index of the reference video whose soundtrack audio ``k``
+    belongs to, or ``-1`` for a standalone reference audio.
+    """
+
+    audios: list[torch.Tensor] = field(default_factory=list)  # [T, 64]
+    images: list[torch.Tensor] = field(default_factory=list)  # [C, 1, h, w]
+    videos: list[torch.Tensor] = field(default_factory=list)  # [C, t, h, w]
+    audio_parents: list[int] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if len(self.audio_parents) != len(self.audios):
+            if not self.audio_parents and not self.audios:
+                return
+            raise ValueError(
+                f"Magi2References audio_parents length ({len(self.audio_parents)}) "
+                f"must match audios length ({len(self.audios)})."
+            )
+        for parent in self.audio_parents:
+            if parent != -1 and not (0 <= parent < len(self.videos)):
+                raise ValueError(
+                    f"Magi2References audio_parent {parent} out of range for {len(self.videos)} video(s)."
+                )
+
+    @property
+    def has_refs(self) -> bool:
+        return bool(self.audios or self.images or self.videos)
+
+    def to(self, device: torch.device | str) -> Magi2References:
+        return Magi2References(
+            audios=[t.detach().to(device=device, dtype=torch.float32) for t in self.audios],
+            images=[t.detach().to(device=device, dtype=torch.float32) for t in self.images],
+            videos=[t.detach().to(device=device, dtype=torch.float32) for t in self.videos],
+            audio_parents=list(self.audio_parents),
+        )
+
+    def to_cpu_dict(self) -> dict[str, Any]:
+        return {
+            "audios": [t.detach().cpu().to(torch.float32).contiguous() for t in self.audios],
+            "images": [t.detach().cpu().to(torch.float32).contiguous() for t in self.images],
+            "videos": [t.detach().cpu().to(torch.float32).contiguous() for t in self.videos],
+            "audio_parents": [int(p) for p in self.audio_parents],
+        }
+
+    @classmethod
+    def from_cpu_dict(cls, payload: dict[str, Any] | None, device: torch.device | str) -> Magi2References | None:
+        if payload is None:
+            return None
+        refs = cls(
+            audios=[t.to(device=device, dtype=torch.float32).detach() for t in payload.get("audios", [])],
+            images=[t.to(device=device, dtype=torch.float32).detach() for t in payload.get("images", [])],
+            videos=[t.to(device=device, dtype=torch.float32).detach() for t in payload.get("videos", [])],
+            audio_parents=[int(p) for p in payload.get("audio_parents", [])],
+        )
+        return refs if refs.has_refs else None
 
 
 @dataclass(frozen=True)
@@ -197,6 +263,35 @@ def _audio_time_positions(
     return (index + 0.5) * step * cfg.time_pos_fps
 
 
+class _Clock:
+    """Shared time-axis helper matching vLLM-Omni ``data_proxy._Clock``."""
+
+    def __init__(self, cfg: Magi2GenerationConfig, stride: int, device: torch.device | str) -> None:
+        self.cfg, self.stride, self.device = cfg, stride, device
+
+    def video_seconds(self, latent_t: int, fps: float) -> float:
+        if latent_t <= 0:
+            return 0.0
+        return (1.0 + (latent_t - 1) * self.stride) / fps
+
+    def audio_seconds(self, count: int) -> float:
+        return count / self.cfg.audio_latent_fps if count > 0 else 0.0
+
+    def video_positions(self, latent_t: int, fps: float, seconds: float | None = None) -> torch.Tensor:
+        seconds = self.video_seconds(latent_t, fps) if seconds is None else seconds
+        zero = torch.zeros(1, device=self.device, dtype=torch.float32)
+        if latent_t == 1:
+            return zero
+        chunk = (seconds - 1.0 / fps) / (latent_t - 1)
+        index = torch.arange(latent_t - 1, device=self.device, dtype=torch.float32)
+        return torch.cat([zero, 1.0 / fps + chunk * (index + 0.5)]) * self.cfg.time_pos_fps
+
+    def audio_positions(self, count: int, start: float, seconds: float | None = None) -> torch.Tensor:
+        index = torch.arange(count, device=self.device, dtype=torch.float32)
+        step = 1.0 / self.cfg.audio_latent_fps if seconds is None else seconds / count
+        return start + (index + 0.5) * step * self.cfg.time_pos_fps
+
+
 def _build_t2va_coords(
     cfg: Magi2GenerationConfig,
     grid: tuple[int, int, int],
@@ -228,6 +323,77 @@ def _build_t2va_coords(
     return coords
 
 
+def _build_multimodal_coords(
+    cfg: Magi2GenerationConfig,
+    grid: tuple[int, int, int],
+    audio_len: int,
+    text_len: int,
+    refs: Magi2References,
+    device: torch.device | str,
+) -> list[torch.Tensor]:
+    """Build grouped 4-axis coords matching vLLM-Omni ``data_proxy._coords`` bit-for-bit."""
+    stride = cfg.video_vae_stride[0]
+    clock, tpf, ref_fps = _Clock(cfg, stride, device), cfg.time_pos_fps, REFERENCE_VIDEO_FPS
+    t_size, h_size, w_size = grid
+    seconds = max(clock.video_seconds(t_size, cfg.fps), clock.audio_seconds(audio_len))
+    coords: list[torch.Tensor] = []
+    cursor = 0
+
+    def add(value: torch.Tensor, group: int, text: bool = False) -> None:
+        count = value.shape[0]
+        axis = torch.arange(group, group + count, device=device) if text else torch.full((count,), group, device=device)
+        coords.append(to_4axis(value, axis, zero_thw=text))
+
+    add(
+        get_coords(
+            (t_size, h_size, w_size), (t_size, h_size, w_size), clock.video_positions(t_size, cfg.fps, seconds), device
+        ),
+        cursor,
+    )
+    cursor += 1
+    if audio_len:
+        audio_t = clock.audio_positions(audio_len, 0.0, seconds)
+        add(get_coords((audio_len, 1, 1), (audio_len, 1, 1), audio_t, device), cursor)
+        cursor += 1
+    if text_len:
+        add(get_coords((text_len, 1, 1), (1, 1, 1), device=device), cursor, text=True)
+        cursor += text_len + 1
+
+    paired = {parent: k for k, parent in enumerate(refs.audio_parents) if parent != -1}
+    slots: list[tuple[tuple[str, int], float]] = [
+        (("audio", k), clock.audio_seconds(audio.shape[0]))
+        for k, (audio, parent) in enumerate(zip(refs.audios, refs.audio_parents, strict=True))
+        if parent == -1
+    ]
+    slots += [(("image", k), 0.0) for k in range(len(refs.images))]
+    for k, video in enumerate(refs.videos):
+        span = clock.video_seconds(video.shape[1], ref_fps)
+        if k in paired:
+            span = max(span, clock.audio_seconds(refs.audios[paired[k]].shape[0]))
+        slots.append((("video", k), span))
+
+    where: dict[tuple[str, int], tuple[int, float]] = {}
+    start = (seconds + 1.0) * tpf
+    for key, span in slots:
+        where[key] = (cursor, start)
+        cursor += 1
+        start += (span + 1.0) * tpf
+
+    for k, (audio, parent) in enumerate(zip(refs.audios, refs.audio_parents, strict=True)):
+        group, t0 = where[("audio", k) if parent == -1 else ("video", parent)]
+        count = audio.shape[0]
+        add(get_coords((count, 1, 1), (count, 1, 1), clock.audio_positions(count, t0), device), group)
+    for k, image in enumerate(refs.images):
+        group, t0 = where[("image", k)]
+        h, w = image.shape[-2:]
+        add(get_coords((1, h, w), (1, h, w), torch.tensor([t0], device=device), device), group)
+    for k, video in enumerate(refs.videos):
+        group, t0 = where[("video", k)]
+        t, h, w = video.shape[1:]
+        add(get_coords((t, h, w), (t, h, w), t0 + clock.video_positions(t, ref_fps), device), group)
+    return coords
+
+
 class Magi2Sequence:
     """Single-stream metadata and differentiable packing for :class:`Magi2ForTraining`."""
 
@@ -238,6 +404,7 @@ class Magi2Sequence:
         grid: tuple[int, int, int],
         audio_len: int,
         text: torch.Tensor,
+        refs: Magi2References | None = None,
         device: torch.device | str | None = None,
         pad_multiple: int = 1,
     ) -> None:
@@ -251,25 +418,63 @@ class Magi2Sequence:
         self.audio_rows = audio_len
         self.text_len = int(text.shape[0])
         self.row_channels = cfg.latent_row_channels
+        self.refs = refs if (refs is not None and refs.has_refs) else None
 
-        sizes = [self.video_rows, self.audio_rows, self.text_len]
-        self.valid = sum(sizes)
-        self.total = math.ceil(self.valid / pad_multiple) * pad_multiple
-        self.pad = self.total - self.valid
+        if self.refs is None:
+            sizes = [self.video_rows, self.audio_rows, self.text_len]
+            self.ref_rows = 0
+            self.valid = sum(sizes)
+            self.total = math.ceil(self.valid / pad_multiple) * pad_multiple
+            self.pad = self.total - self.valid
 
-        self.modality = torch.repeat_interleave(
-            torch.tensor([VIDEO, AUDIO, TEXT, TEXT], device=device, dtype=torch.long),
-            torch.tensor(sizes + [self.pad], device=device, dtype=torch.long),
-        )
-        coord_parts = _build_t2va_coords(cfg, grid, audio_len, self.text_len, device)
-        if self.pad:
-            pad_coords = get_coords((self.pad, 1, 1), (self.pad, 1, 1), device=device)
-            coord_parts.append(to_4axis(pad_coords, torch.zeros(self.pad, device=device), zero_thw=True))
-        self.coords = torch.cat(coord_parts, dim=0)
+            self.modality = torch.repeat_interleave(
+                torch.tensor([VIDEO, AUDIO, TEXT, TEXT], device=device, dtype=torch.long),
+                torch.tensor(sizes + [self.pad], device=device, dtype=torch.long),
+            )
+            coord_parts = _build_t2va_coords(cfg, grid, audio_len, self.text_len, device)
+            if self.pad:
+                pad_coords = get_coords((self.pad, 1, 1), (self.pad, 1, 1), device=device)
+                coord_parts.append(to_4axis(pad_coords, torch.zeros(self.pad, device=device), zero_thw=True))
+            self.coords = torch.cat(coord_parts, dim=0)
 
-        # Static zero rows for [text, pad] in x; Magi2ForTraining reads text features directly from self.text.
-        suffix_len = self.total - self.video_rows - self.audio_rows
-        self.suffix_x = torch.zeros(suffix_len, self.row_channels, device=device, dtype=torch.float32)
+            # Static zero rows for [text, pad] in x; Magi2ForTraining reads text directly from self.text.
+            suffix_len = self.total - self.video_rows - self.audio_rows
+            self.suffix_x = torch.zeros(suffix_len, self.row_channels, device=device, dtype=torch.float32)
+        else:
+            chunks: list[tuple[int, torch.Tensor]] = [(AUDIO, audio) for audio in self.refs.audios]
+            chunks += [(VIDEO, tokens(image)) for image in self.refs.images]
+            chunks += [(VIDEO, tokens(video)) for video in self.refs.videos]
+            ref_sizes = [int(rows.shape[0]) for _, rows in chunks]
+            sizes = [self.video_rows, self.audio_rows, self.text_len] + ref_sizes
+            self.ref_rows = sum(ref_sizes)
+            self.valid = sum(sizes)
+            self.total = math.ceil(self.valid / pad_multiple) * pad_multiple
+            self.pad = self.total - self.valid
+
+            modality_kinds = [VIDEO, AUDIO, TEXT] + [kind for kind, _ in chunks] + [TEXT]
+            self.modality = torch.repeat_interleave(
+                torch.tensor(modality_kinds, device=device, dtype=torch.long),
+                torch.tensor(sizes + [self.pad], device=device, dtype=torch.long),
+            )
+            coord_parts = _build_multimodal_coords(cfg, grid, audio_len, self.text_len, self.refs, device)
+            if self.pad:
+                pad_coords = get_coords((self.pad, 1, 1), (self.pad, 1, 1), device=device)
+                coord_parts.append(to_4axis(pad_coords, torch.zeros(self.pad, device=device), zero_thw=True))
+            self.coords = torch.cat(coord_parts, dim=0)
+
+            # Static rows for [text(zeros), ref_audios, ref_images, ref_videos, pad(zeros)].
+            suffix_len = self.total - self.video_rows - self.audio_rows
+            suffix_x = torch.zeros(suffix_len, self.row_channels, device=device, dtype=torch.float32)
+            offset = self.text_len
+            for _, rows in chunks:
+                n_rows = int(rows.shape[0])
+                n_ch = int(rows.shape[1])
+                if n_ch > self.row_channels:
+                    raise ValueError(f"Reference latent channels {n_ch} exceed row_channels {self.row_channels}.")
+                suffix_x[offset : offset + n_rows, :n_ch] = rows.detach().to(device=device, dtype=torch.float32)
+                offset += n_rows
+            self.suffix_x = suffix_x
+
         # Keep strictly unpadded valid text rows matching order.counts[2] in Magi2ForTraining.forward.
         self.text = text.to(device=device)
 
@@ -291,6 +496,7 @@ class Magi2Sequence:
                 t_parts.append(at)
             else:
                 raise ValueError(f"audio_t length {at.numel()} must be 1 or audio_rows={self.audio_rows}.")
+        # Text, static reference rows, and pad rows all use raw_t=0.0 before valid masking.
         t_parts.append(torch.zeros(self.total - self.video_rows - self.audio_rows, device=self.device))
         raw_t = torch.cat(t_parts, dim=0)
         time_features = sinusoidal_embedding_1d(self.cfg.time_channel_dim, raw_t)

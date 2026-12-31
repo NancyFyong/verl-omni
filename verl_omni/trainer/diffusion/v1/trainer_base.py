@@ -652,6 +652,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             # prompts and refills its watermark.
             self.on_train_begin()
             self._restore_dataloader_state()
+            self._init_recovery_checkpoint_state()
             self.prev_step_profile = False
             self.curr_step_profile = (
                 self.global_steps in self.config.global_profiler.steps
@@ -675,7 +676,11 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                     )
                     if did_save_checkpoint:
                         with marked_timer("save_checkpoint", self.timing_raw, color="green"):
-                            self._save_checkpoint()
+                            self._save_checkpoint(kind="formal")
+                    elif self._should_save_recovery_checkpoint(did_save_formal=False):
+                        with marked_timer("save_recovery_checkpoint", self.timing_raw, color="yellow"):
+                            self._save_checkpoint(kind="recovery")
+                        did_save_checkpoint = True
                     self.on_step_end()
                     self._on_profiling_step_end()
                     metrics.update(self._consume_sync_metrics())
@@ -738,7 +743,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 self.global_steps += 1
                 SkipManager.set_step(self.global_steps)
                 current_epoch = (self.global_steps - 1) // self.steps_per_epoch
-                if is_step_limit_reached:
+                if is_step_limit_reached or getattr(self, "_recovery_signal_requested", False):
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     break
@@ -2824,18 +2829,74 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 }
             )
 
-    def _save_checkpoint(self):
+    def _init_recovery_checkpoint_state(self) -> None:
+        import signal
+        import time
+
+        interval_cfg = float(self.config.trainer.get("recovery_save_interval_s", 0) or 0)
+        interval_env = float(os.environ.get("MAGI2_RECOVERY_SAVE_INTERVAL_S", "0") or 0)
+        self._recovery_save_interval_s = interval_cfg if interval_cfg > 0 else interval_env
+        self._last_checkpoint_monotonic = time.monotonic()
+        self._recovery_signal_requested = False
+
+        trap_cfg = bool(self.config.trainer.get("recovery_enable_signal_trap", False))
+        trap_env = os.environ.get("MAGI2_RECOVERY_SIGNAL_TRAP", "0") == "1"
+        if trap_cfg or trap_env:
+            for sig in (signal.SIGTERM, getattr(signal, "SIGUSR1", None)):
+                if sig is not None:
+                    try:
+                        signal.signal(sig, self._handle_recovery_signal)
+                    except (ValueError, OSError):
+                        pass
+
+    def _handle_recovery_signal(self, signum, _frame) -> None:
+        logger.warning(f"Received signal {signum}; scheduling clean-boundary temporary recovery checkpoint.")
+        self._recovery_signal_requested = True
+
+    def _should_save_recovery_checkpoint(self, *, did_save_formal: bool) -> bool:
+        import time
+
+        if did_save_formal:
+            return False
+        if getattr(self, "_recovery_signal_requested", False):
+            return True
+        interval = float(getattr(self, "_recovery_save_interval_s", 0.0) or 0.0)
+        if interval <= 0.0:
+            return False
+        last_ts = float(getattr(self, "_last_checkpoint_monotonic", 0.0) or 0.0)
+        return (time.monotonic() - last_ts) >= interval
+
+    def _write_checkpoint_sentinel(self, ckpt_folder: str, *, kind: str) -> None:
+        import datetime
+        import json
+
+        sentinel = {
+            "global_step": int(self.global_steps),
+            "kind": kind,
+            "trigger_eval": kind == "formal",
+            "completed_at_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        }
+        target = os.path.join(ckpt_folder, "COMPLETED.json")
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sentinel, f, indent=2, sort_keys=True)
+        os.replace(tmp, target)
+
+    def _save_checkpoint(self, *, kind: str = "formal"):
+        import time
+
         from verl.utils.misc.fs import local_mkdir_safe
 
+        prefix = "global_step_" if kind == "formal" else "recovery_step_"
         local_global_step_folder = os.path.join(
-            self.config.trainer.default_local_dir, f"global_step_{self.global_steps}"
+            self.config.trainer.default_local_dir, f"{prefix}{self.global_steps}"
         )
-        logger.info(f"Saving diffusion checkpoint to {local_global_step_folder}")
+        logger.info(f"Saving diffusion {kind} checkpoint to {local_global_step_folder}")
         actor_local_path = os.path.join(local_global_step_folder, "actor")
         actor_remote_path = (
             None
             if self.config.trainer.default_hdfs_dir is None
-            else os.path.join(self.config.trainer.default_hdfs_dir, f"global_step_{self.global_steps}", "actor")
+            else os.path.join(self.config.trainer.default_hdfs_dir, f"{prefix}{self.global_steps}", "actor")
         )
         max_actor_ckpt_to_keep = self.config.trainer.get("max_actor_ckpt_to_keep", None)
         self.actor_rollout_wg.save_checkpoint(
@@ -2847,11 +2908,47 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
         if self.streaming_dataloader is not None:
             ray.get(self.streaming_dataloader.save_checkpoint.remote(local_global_step_folder, self.global_steps))
         elif getattr(self, "train_dataloader", None) is not None:
-            torch.save(self.train_dataloader.state_dict(), os.path.join(local_global_step_folder, "data.pt"))
+            data_tmp = os.path.join(local_global_step_folder, "data.pt.tmp")
+            torch.save(self.train_dataloader.state_dict(), data_tmp)
+            os.replace(data_tmp, os.path.join(local_global_step_folder, "data.pt"))
 
-        latest = os.path.join(self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt")
-        with open(latest, "w") as f:
+        self._write_checkpoint_sentinel(local_global_step_folder, kind=kind)
+        pointer_name = "latest_checkpointed_iteration.txt" if kind == "formal" else "latest_recovery_checkpoint.txt"
+        pointer_path = os.path.join(self.config.trainer.default_local_dir, pointer_name)
+        tmp_ptr = pointer_path + ".tmp"
+        with open(tmp_ptr, "w", encoding="utf-8") as f:
             f.write(str(self.global_steps))
+        os.replace(tmp_ptr, pointer_path)
+        self._last_checkpoint_monotonic = time.monotonic()
+
+    @staticmethod
+    def _parse_ckpt_step(folder: str) -> int:
+        base = os.path.basename(folder.rstrip(os.sep))
+        if base.startswith("global_step_"):
+            return int(base.split("global_step_")[-1])
+        if base.startswith("recovery_step_"):
+            return int(base.split("recovery_step_")[-1])
+        raise ValueError(f"Cannot parse checkpoint step from {folder!r}")
+
+    def _find_latest_verified_ckpt(self, checkpoint_folder: str) -> str | None:
+        best_step = -1
+        best_path: str | None = None
+        formal_path = find_latest_ckpt_path(checkpoint_folder)
+        if formal_path is not None:
+            best_step = self._parse_ckpt_step(formal_path)
+            best_path = formal_path
+        if os.path.isdir(checkpoint_folder):
+            for entry in os.listdir(checkpoint_folder):
+                if not entry.startswith("recovery_step_"):
+                    continue
+                cand = os.path.join(checkpoint_folder, entry)
+                if not os.path.isfile(os.path.join(cand, "COMPLETED.json")):
+                    continue
+                step = self._parse_ckpt_step(cand)
+                if step > best_step:
+                    best_step = step
+                    best_path = cand
+        return best_path
 
     def _load_checkpoint(self):
         self.global_steps = 0
@@ -2861,7 +2958,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
             checkpoint_folder = self.config.trainer.default_local_dir
             if not os.path.isabs(checkpoint_folder):
                 checkpoint_folder = os.path.join(os.getcwd(), checkpoint_folder)
-            global_step_folder = find_latest_ckpt_path(checkpoint_folder)
+            global_step_folder = self._find_latest_verified_ckpt(checkpoint_folder)
             if global_step_folder is None:
                 logger.info("Training from scratch")
                 return
@@ -2876,7 +2973,7 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                 "Available options: ['disable', 'auto', 'resume_path']."
             )
 
-        self.global_steps = int(global_step_folder.split("global_step_")[-1])
+        self.global_steps = self._parse_ckpt_step(global_step_folder)
         logger.info(f"Resuming diffusion from {global_step_folder}, global_steps={self.global_steps}")
         self.actor_rollout_wg.load_checkpoint(
             os.path.join(global_step_folder, "actor"),

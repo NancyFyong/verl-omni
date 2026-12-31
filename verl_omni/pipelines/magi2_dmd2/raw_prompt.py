@@ -11,15 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Raw-prompt dataset and on-demand frozen Qwen3.5-27B text encoder for MAGI-2 Stage 2."""
+"""Raw-prompt & R2V dataset, global 70/30 mixer, and on-demand frozen encoders for MAGI-2 Stage 2."""
 
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,16 +29,23 @@ import torch
 from omegaconf import DictConfig
 from tensordict import TensorDict
 from torch import nn
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 from verl.utils.tensor import tensordict_utils as tu
+
+from .sequence import Magi2References
 
 __all__ = [
     "MAGI2_QWEN_FEATURE_DIM",
     "MAGI2_QWEN_FEATURE_LAYER",
+    "Magi2GlobalRatioMixerSampler",
     "Magi2OnlineTextEncoder",
     "Magi2RawPromptDataset",
+    "Magi2ReferenceVAEEncoder",
+    "canonicalize_ref_spec",
+    "get_or_init_magi2_ref_vae_encoder",
     "get_or_init_magi2_text_encoder",
     "magi2_raw_prompt_collate_fn",
+    "resolve_batch_conditions",
     "resolve_batch_prompt_embeds",
 ]
 
@@ -144,11 +152,85 @@ def _extract_uid(row: Mapping[str, Any], fallback_idx: int) -> str:
     return f"prompt_{fallback_idx:06d}"
 
 
+def _as_media_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, list):
+                raise ValueError(f"Expected JSON list for reference media field, got {type(parsed).__name__}.")
+            return parsed
+        return [stripped]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [x for x in value if x is not None and str(x).strip() != ""]
+    return [value]
+
+
+def _parse_reference_groups(value: Any) -> list[dict[str, Any]] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = json.loads(stripped)
+        if not isinstance(parsed, list):
+            raise ValueError("reference_groups JSON must decode to a list.")
+        return parsed
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if isinstance(value, list):
+        return value
+    raise ValueError(f"Unsupported reference_groups type: {type(value).__name__}.")
+
+
+def canonicalize_ref_spec(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Extract canonical JSON ``(ref_spec, ref_digest)`` from a dataset row; empty strings for T2VA."""
+    existing_spec = row.get("ref_spec")
+    if isinstance(existing_spec, str) and existing_spec.strip():
+        payload = json.loads(existing_spec)
+        if not isinstance(payload, dict):
+            raise ValueError("ref_spec JSON must decode to a dict.")
+        images = _as_media_list(payload.get("images"))
+        videos = _as_media_list(payload.get("videos"))
+        audios = _as_media_list(payload.get("audios"))
+        ref_groups = _parse_reference_groups(payload.get("reference_groups"))
+    else:
+        images = _as_media_list(row.get("images"))
+        videos = _as_media_list(row.get("videos"))
+        audios = _as_media_list(row.get("audios"))
+        ref_groups = _parse_reference_groups(row.get("reference_groups"))
+
+    if not (images or videos or audios):
+        if str(row.get("modality_mode", "") or "").strip().lower() == "r2v":
+            raise ValueError(f"Row marked modality_mode='r2v' has empty images/videos/audios: uid={row.get('uid')!r}")
+        return "", ""
+
+    spec_obj = {
+        "images": images,
+        "videos": videos,
+        "audios": audios,
+        "reference_groups": ref_groups,
+    }
+    spec_json = json.dumps(spec_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    explicit_digest = str(row.get("ref_digest", "") or "").strip()
+    digest = explicit_digest if explicit_digest else hashlib.sha256(spec_json.encode("utf-8")).hexdigest()
+    return spec_json, digest
+
+
 class Magi2RawPromptDataset(Dataset):
-    """Raw-text prompt dataset for MAGI-2 Stage 2 on-demand Qwen3.5-27B encoding.
+    """Raw-text + optional R2V dataset for MAGI-2 Stage 2 on-demand encoding.
 
     Reads ``.parquet``, ``.jsonl``, ``.json``, ``.csv``, or ``.txt`` prompt manifests directly
-    without requiring any precomputed text-embedding cache.
+    without requiring any precomputed text-embedding cache. Supports optional ``r2v_train_files``
+    in ``config`` (or mixed T2VA/R2V rows in ``data_files``) and tracks ``t2va_indices`` /
+    ``r2v_indices`` for :class:`Magi2GlobalRatioMixerSampler`.
     """
 
     def __init__(
@@ -163,17 +245,29 @@ class Magi2RawPromptDataset(Dataset):
         self.config = config
         prompt_key = _cfg_get(config, "prompt_key", None)
         self.emit_sample_clip_geometry = bool(_cfg_get(config, "emit_sample_clip_geometry", False))
+        r2v_files = _cfg_get(config, "r2v_train_files", None) or _cfg_get(config, "r2v_files", None)
+
+        all_paths = _expand_input_paths(data_files)
+        if r2v_files:
+            all_paths.extend(_expand_input_paths(r2v_files))
 
         records: list[dict[str, Any]] = []
-        for path in _expand_input_paths(data_files):
+        t2va_indices: list[int] = []
+        r2v_indices: list[int] = []
+        for path in all_paths:
             for row in _read_rows_from_file(path):
                 prompt = _extract_prompt(row, prompt_key)
                 uid = _extract_uid(row, len(records))
+                ref_spec, ref_digest = canonicalize_ref_spec(row)
+                modality_mode = "r2v" if ref_spec else "t2va"
                 entry: dict[str, Any] = {
                     "raw_prompt": prompt,
                     "uid": uid,
                     "task": str(row.get("task", "") or ""),
-                    "source": str(row.get("source", "") or ""),
+                    "source": str(row.get("source", "") or row.get("source_dataset", "") or ""),
+                    "modality_mode": modality_mode,
+                    "ref_spec": ref_spec,
+                    "ref_digest": ref_digest,
                 }
                 if self.emit_sample_clip_geometry:
                     for src_key, dst_key in (
@@ -183,7 +277,12 @@ class Magi2RawPromptDataset(Dataset):
                     ):
                         if row.get(src_key) is not None and str(row.get(src_key)).strip() != "":
                             entry[dst_key] = row[src_key]
+                idx = len(records)
                 records.append(entry)
+                if modality_mode == "r2v":
+                    r2v_indices.append(idx)
+                else:
+                    t2va_indices.append(idx)
                 if max_samples is not None and int(max_samples) > 0 and len(records) >= int(max_samples):
                     break
             if max_samples is not None and int(max_samples) > 0 and len(records) >= int(max_samples):
@@ -192,6 +291,8 @@ class Magi2RawPromptDataset(Dataset):
         if not records:
             raise ValueError(f"Magi2RawPromptDataset found zero valid raw prompts in {data_files!r}.")
         self._records = records
+        self.t2va_indices = t2va_indices
+        self.r2v_indices = r2v_indices
 
     def __len__(self) -> int:
         return len(self._records)
@@ -204,6 +305,9 @@ class Magi2RawPromptDataset(Dataset):
             "uid": rec["uid"],
             "task": rec["task"],
             "source": rec["source"],
+            "modality_mode": rec["modality_mode"],
+            "ref_spec": rec["ref_spec"],
+            "ref_digest": rec["ref_digest"],
         }
         if self.emit_sample_clip_geometry:
             for key, dtype in (
@@ -218,7 +322,7 @@ class Magi2RawPromptDataset(Dataset):
 
 
 def magi2_raw_prompt_collate_fn(features: list[dict[str, Any]]) -> dict[str, Any]:
-    """Collate raw-prompt records into a batch with ``sample_index`` tensor and ``raw_prompt``/``uid``."""
+    """Collate raw-prompt/R2V records into a batch with ``sample_index`` tensor and metadata."""
     if not features:
         raise ValueError("magi2_raw_prompt_collate_fn received an empty batch.")
     batch: dict[str, Any] = {
@@ -228,6 +332,10 @@ def magi2_raw_prompt_collate_fn(features: list[dict[str, Any]]) -> dict[str, Any
         "task": np.array([f.get("task", "") for f in features], dtype=object),
         "source": np.array([f.get("source", "") for f in features], dtype=object),
     }
+    if any("ref_spec" in f or "modality_mode" in f for f in features):
+        batch["modality_mode"] = np.array([f.get("modality_mode", "t2va") for f in features], dtype=object)
+        batch["ref_spec"] = np.array([f.get("ref_spec", "") for f in features], dtype=object)
+        batch["ref_digest"] = np.array([f.get("ref_digest", "") for f in features], dtype=object)
     for scalar_key in ("clip_width", "clip_height", "clip_seconds"):
         present = [scalar_key in f for f in features]
         if any(present):
@@ -237,21 +345,176 @@ def magi2_raw_prompt_collate_fn(features: list[dict[str, Any]]) -> dict[str, Any
     return batch
 
 
+class Magi2GlobalRatioMixerSampler(Sampler[int]):
+    """Resumable global T2VA / R2V stream mixer without per-microbatch rounding (§4.1).
+
+    Maintains independent shuffled cursors over ``t2va_indices`` and ``r2v_indices``, a
+    bounded ratio credit remainder ``r2v_credit`` in ``(-1, 1)``, and an explicit CPU RNG
+    so ``state_dict()`` / ``load_state_dict()`` reproduces the exact subsequent sample stream
+    across restarts (persisted automatically by ``StatefulDataLoader`` into ``data.pt``).
+    """
+
+    def __init__(
+        self,
+        data_source: Magi2RawPromptDataset,
+        data_config: DictConfig | Mapping[str, Any] | None = None,
+        *,
+        r2v_ratio: float | None = None,
+        seed: int | None = None,
+        num_samples: int | None = None,
+    ) -> None:
+        self.data_source = data_source
+        cfg_ratio = _cfg_get(data_config, "r2v_ratio", 0.3) if r2v_ratio is None else r2v_ratio
+        self.r2v_ratio = float(cfg_ratio)
+        if not (0.0 <= self.r2v_ratio <= 1.0):
+            raise ValueError(f"r2v_ratio must lie in [0, 1], got {self.r2v_ratio!r}.")
+        self.seed = int(_cfg_get(data_config, "seed", 42) if seed is None else seed)
+
+        self.t2va_pool = list(getattr(data_source, "t2va_indices", []))
+        self.r2v_pool = list(getattr(data_source, "r2v_indices", []))
+        if self.r2v_ratio < 1.0 and not self.t2va_pool:
+            raise ValueError("Magi2GlobalRatioMixerSampler requires a non-empty T2VA pool when r2v_ratio < 1.0.")
+        if self.r2v_ratio > 0.0 and not self.r2v_pool:
+            raise ValueError(
+                "Magi2GlobalRatioMixerSampler requires a non-empty R2V pool when r2v_ratio > 0.0 "
+                "(§4.1 forbids silently falling back to T2VA-only)."
+            )
+
+        self._num_samples = int(num_samples) if num_samples is not None else len(data_source)
+        if self._num_samples <= 0:
+            raise ValueError(f"Sampler num_samples must be positive, got {self._num_samples}.")
+
+        self._rng = torch.Generator("cpu").manual_seed(self.seed)
+        self._t2va_epoch = 0
+        self._r2v_epoch = 0
+        self._t2va_cursor = 0
+        self._r2v_cursor = 0
+        self._t2va_order: list[int] = self._shuffled_pool(self.t2va_pool, "t2va", 0)
+        self._r2v_order: list[int] = self._shuffled_pool(self.r2v_pool, "r2v", 0)
+        self._r2v_credit: float = 0.0
+        self._t2va_draws: int = 0
+        self._r2v_draws: int = 0
+        self._yielded_in_iter: int = 0
+
+    def _shuffled_pool(self, pool: list[int], tag: str, epoch: int) -> list[int]:
+        if not pool:
+            return []
+        digest = hashlib.sha256(f"{self.seed}:{tag}:{epoch}".encode()).digest()
+        pool_seed = int.from_bytes(digest[:8], "little") & ((1 << 63) - 1)
+        gen = torch.Generator("cpu").manual_seed(pool_seed)
+        perm = torch.randperm(len(pool), generator=gen).tolist()
+        return [pool[i] for i in perm]
+
+    def _draw_from_pool(self, is_r2v: bool) -> int:
+        if is_r2v:
+            if self._r2v_cursor >= len(self._r2v_order):
+                self._r2v_epoch += 1
+                self._r2v_order = self._shuffled_pool(self.r2v_pool, "r2v", self._r2v_epoch)
+                self._r2v_cursor = 0
+            idx = self._r2v_order[self._r2v_cursor]
+            self._r2v_cursor += 1
+            self._r2v_draws += 1
+            return idx
+        if self._t2va_cursor >= len(self._t2va_order):
+            self._t2va_epoch += 1
+            self._t2va_order = self._shuffled_pool(self.t2va_pool, "t2va", self._t2va_epoch)
+            self._t2va_cursor = 0
+        idx = self._t2va_order[self._t2va_cursor]
+        self._t2va_cursor += 1
+        self._t2va_draws += 1
+        return idx
+
+    def _next_index(self) -> int:
+        if self.r2v_ratio <= 0.0:
+            choose_r2v = False
+        elif self.r2v_ratio >= 1.0:
+            choose_r2v = True
+        elif self._r2v_credit >= 1.0 - 1e-12:
+            choose_r2v = True
+        elif self._r2v_credit <= -1.0 + 1e-12:
+            choose_r2v = False
+        else:
+            u = float(torch.rand((1,), generator=self._rng, dtype=torch.float64).item())
+            choose_r2v = u < self.r2v_ratio
+        self._r2v_credit += self.r2v_ratio - (1.0 if choose_r2v else 0.0)
+        return self._draw_from_pool(choose_r2v)
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+    def __iter__(self) -> Iterator[int]:
+        if self._yielded_in_iter >= self._num_samples:
+            self._yielded_in_iter = 0
+        while self._yielded_in_iter < self._num_samples:
+            idx = self._next_index()
+            self._yielded_in_iter += 1
+            yield idx
+        self._yielded_in_iter = 0
+
+    def stats(self) -> dict[str, Any]:
+        total = self._t2va_draws + self._r2v_draws
+        return {
+            "t2va_pool_size": len(self.t2va_pool),
+            "r2v_pool_size": len(self.r2v_pool),
+            "t2va_draws": self._t2va_draws,
+            "r2v_draws": self._r2v_draws,
+            "observed_r2v_ratio": (self._r2v_draws / total) if total > 0 else 0.0,
+            "t2va_epoch": self._t2va_epoch,
+            "r2v_epoch": self._r2v_epoch,
+            "r2v_credit": self._r2v_credit,
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "r2v_ratio": self.r2v_ratio,
+            "seed": self.seed,
+            "num_samples": self._num_samples,
+            "t2va_epoch": self._t2va_epoch,
+            "r2v_epoch": self._r2v_epoch,
+            "t2va_cursor": self._t2va_cursor,
+            "r2v_cursor": self._r2v_cursor,
+            "t2va_draws": self._t2va_draws,
+            "r2v_draws": self._r2v_draws,
+            "r2v_credit": self._r2v_credit,
+            "yielded_in_iter": self._yielded_in_iter,
+            "rng_state": self._rng.get_state().clone(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if int(state.get("version", -1)) != 1:
+            raise ValueError(f"Unsupported Magi2GlobalRatioMixerSampler state version: {state.get('version')!r}")
+        if abs(float(state["r2v_ratio"]) - self.r2v_ratio) > 1e-9:
+            raise ValueError(f"Mixer r2v_ratio mismatch on resume: {state['r2v_ratio']} vs {self.r2v_ratio}.")
+        self._t2va_epoch = int(state["t2va_epoch"])
+        self._r2v_epoch = int(state["r2v_epoch"])
+        self._t2va_cursor = int(state["t2va_cursor"])
+        self._r2v_cursor = int(state["r2v_cursor"])
+        self._t2va_draws = int(state["t2va_draws"])
+        self._r2v_draws = int(state["r2v_draws"])
+        self._r2v_credit = float(state["r2v_credit"])
+        self._yielded_in_iter = int(state.get("yielded_in_iter", 0))
+        self._t2va_order = self._shuffled_pool(self.t2va_pool, "t2va", self._t2va_epoch)
+        self._r2v_order = self._shuffled_pool(self.r2v_pool, "r2v", self._r2v_epoch)
+        self._rng.set_state(state["rng_state"].to(dtype=torch.uint8, device="cpu"))
+
+
 def _assert_frozen_eval(module: Any) -> None:
     if isinstance(module, nn.Module):
         if module.training:
-            raise RuntimeError("MAGI-2 online text encoder must stay in eval() mode.")
+            raise RuntimeError("MAGI-2 online encoder must stay in eval() mode.")
         trainable = [name for name, p in module.named_parameters() if p.requires_grad]
         if trainable:
-            raise RuntimeError(f"MAGI-2 online text encoder must be frozen; found trainable params: {trainable[:4]}")
+            raise RuntimeError(f"MAGI-2 online encoder must be frozen; found trainable params: {trainable[:4]}")
 
 
 class Magi2OnlineTextEncoder:
-    """Frozen on-demand text encoder yielding BF16 ``[1, L, D]`` features and bool ``[1, L]`` masks.
+    """Frozen on-demand text/multimodal encoder yielding BF16 ``[1, L, D]`` features and bool ``[1, L]`` masks.
 
     Wraps native ``vllm_omni.diffusion.models.magi2.text_encoder.Magi2TextEncoder`` (Qwen3.5-27B,
-    ``FEATURE_LAYER=61``, ``FEATURE_DIM=5120``) for real training, or accepts a lightweight frozen
-    encoder module/callable for deterministic CPU and multi-GPU smoke tests.
+    ``FEATURE_LAYER=61``, ``FEATURE_DIM=5120``) for both T2VA and R2V (ordered ``groups``),
+    keying intra-batch deduplication by ``(prompt, ref_digest)`` so R2V never collides with
+    same-text T2VA prompts.
     """
 
     def __init__(
@@ -296,14 +559,19 @@ class Magi2OnlineTextEncoder:
         native.to(device=device)
         return cls(native, feature_layer=FEATURE_LAYER, dtype=dtype)
 
-    def _encode_one_uncached(self, prompt: str, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _encode_one_uncached(
+        self,
+        prompt: str,
+        device: torch.device,
+        groups: list[dict[str, Any]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         _assert_frozen_eval(self.encoder)
         t0 = time.perf_counter()
         with torch.no_grad():
             if hasattr(self.encoder, "encode"):
-                raw = self.encoder.encode(prompt)
+                raw = self.encoder.encode(prompt, groups) if groups else self.encoder.encode(prompt)
             elif callable(self.encoder):
-                raw = self.encoder(prompt)
+                raw = self.encoder(prompt, groups) if groups else self.encoder(prompt)
             else:
                 raise TypeError(f"Unsupported MAGI-2 text encoder object: {type(self.encoder)!r}")
 
@@ -336,68 +604,105 @@ class Magi2OnlineTextEncoder:
         self.total_encode_seconds += time.perf_counter() - t0
         return feat, mask_t
 
-    def _encode_unique_texts_with_offload(
-        self, unique_texts: list[str], dev: torch.device
-    ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
-        # Stage frozen Qwen3.5-27B onto GPU only for the encode burst, then immediately return to CPU.
-        out: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    def _encode_unique_items_with_offload(
+        self,
+        unique_items: list[tuple[tuple[str, str], list[dict[str, Any]] | None]],
+        dev: torch.device,
+    ) -> dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]]:
+        out: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
         moved = False
         if self.offload_to_cpu and isinstance(self.encoder, nn.Module) and dev.type == "cuda":
             self.encoder.to(dev)
             moved = True
         try:
-            for text in unique_texts:
+            for key, groups in unique_items:
+                text, _ = key
                 self.unique_prompts_encoded += 1
-                feat, mask = self._encode_one_uncached(text, dev)
-                out[text] = (feat.cpu(), mask.cpu()) if self._node_local_group is not None else (feat, mask)
+                feat, mask = self._encode_one_uncached(text, dev, groups=groups)
+                out[key] = (feat.cpu(), mask.cpu()) if self._node_local_group is not None else (feat, mask)
         finally:
             if moved:
                 self.encoder.to("cpu")
                 torch.cuda.empty_cache()
         return out
 
-    def _encode_list(self, prompts: Sequence[str], dev: torch.device) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    def _encode_list(
+        self,
+        prompts: Sequence[str],
+        dev: torch.device,
+        groups_list: Sequence[list[dict[str, Any]] | None] | None = None,
+        digests: Sequence[str] | None = None,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         texts = [str(p) for p in prompts]
+        norm_groups: list[list[dict[str, Any]] | None] = (
+            list(groups_list) if groups_list is not None else [None] * len(texts)
+        )
+        norm_digests = [str(d) for d in digests] if digests is not None else [""] * len(texts)
+        keys = list(zip(texts, norm_digests, strict=True))
+
         if self._node_local_group is not None:
             import torch.distributed as dist
 
             world_local = dist.get_world_size(self._node_local_group)
-            gathered_prompts: list[list[str] | None] = [None] * world_local
-            dist.all_gather_object(gathered_prompts, texts, group=self._node_local_group)
+            local_payload = list(zip(keys, norm_groups, strict=True))
+            gathered: list[list[tuple[tuple[str, str], list[dict[str, Any]] | None]] | None] = [None] * world_local
+            dist.all_gather_object(gathered, local_payload, group=self._node_local_group)
             if self._is_node_encoder_owner:
-                uniq: list[str] = []
-                seen: set[str] = set()
-                for group_texts in gathered_prompts:
-                    for t in group_texts or ():
-                        if t not in seen:
-                            seen.add(t)
-                            uniq.append(t)
-                encoded_map = self._encode_unique_texts_with_offload(uniq, dev)
+                uniq: list[tuple[tuple[str, str], list[dict[str, Any]] | None]] = []
+                seen: set[tuple[str, str]] = set()
+                for group_items in gathered:
+                    for key, grp in group_items or ():
+                        if key not in seen:
+                            seen.add(key)
+                            uniq.append((key, grp))
+                encoded_map = self._encode_unique_items_with_offload(uniq, dev)
             else:
                 encoded_map = None
             box = [encoded_map]
             dist.broadcast_object_list(box, src=self._node_src_rank, group=self._node_local_group)
-            shared_map: dict[str, tuple[torch.Tensor, torch.Tensor]] = box[0]
+            shared_map: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = box[0]
             return [
-                (shared_map[t][0].to(device=dev, dtype=self.dtype), shared_map[t][1].to(device=dev, dtype=torch.bool))
-                for t in texts
+                (
+                    shared_map[k][0].to(device=dev, dtype=self.dtype),
+                    shared_map[k][1].to(device=dev, dtype=torch.bool),
+                )
+                for k in keys
             ]
 
-        uniq_local = list(dict.fromkeys(texts))
-        local_map = self._encode_unique_texts_with_offload(uniq_local, dev)
-        return [local_map[t] for t in texts]
+        uniq_local: list[tuple[tuple[str, str], list[dict[str, Any]] | None]] = []
+        seen_local: set[tuple[str, str]] = set()
+        for key, grp in zip(keys, norm_groups, strict=True):
+            if key not in seen_local:
+                seen_local.add(key)
+                uniq_local.append((key, grp))
+        local_map = self._encode_unique_items_with_offload(uniq_local, dev)
+        return [local_map[k] for k in keys]
 
-    def encode_single(self, prompt: str, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode one raw prompt into non-inference BF16 ``[1, L, D]`` and bool ``[1, L]``."""
+    def encode_single(
+        self,
+        prompt: str,
+        device: torch.device | str,
+        *,
+        groups: list[dict[str, Any]] | None = None,
+        ref_digest: str = "",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode one raw prompt (with optional R2V groups) into BF16 ``[1, L, D]`` and bool ``[1, L]``."""
         dev = torch.device(device)
-        return self._encode_list([prompt], dev)[0]
+        return self._encode_list([prompt], dev, groups_list=[groups], digests=[ref_digest])[0]
 
-    def encode_batch(self, prompts: Sequence[str], device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode a batch of raw prompts, deduplicating identical prompts within the batch only."""
+    def encode_batch(
+        self,
+        prompts: Sequence[str],
+        device: torch.device | str,
+        *,
+        groups_list: Sequence[list[dict[str, Any]] | None] | None = None,
+        digests: Sequence[str] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode a batch of prompts, deduplicating identical ``(prompt, ref_digest)`` pairs within the batch."""
         if not prompts:
             raise ValueError("Cannot encode an empty prompt batch.")
         dev = torch.device(device)
-        encoded = self._encode_list(prompts, dev)
+        encoded = self._encode_list(prompts, dev, groups_list=groups_list, digests=digests)
 
         hidden = encoded[0][0].shape[-1]
         max_len = max(item[0].shape[1] for item in encoded)
@@ -412,6 +717,204 @@ class Magi2OnlineTextEncoder:
         return padded, padded_mask
 
 
+class Magi2ReferenceVAEEncoder:
+    """Frozen on-demand Wan2.2 + EAR VAE encoder for R2V reference media (§4.1).
+
+    Matches ``vllm_omni.diffusion.models.magi2.pipeline.Magi2Pipeline._encode_conditions``
+    (Wan2.2 latent scale via ``_use_reference_latent_scale``, ``use_sample=False``, and
+    EAR VAE audio latent encoding) with optional node-0 CPU-offload and node-local broadcast.
+    """
+
+    def __init__(
+        self,
+        *,
+        image_vae: Any = None,
+        audio_vae: Any = None,
+        custom_encoder: Any = None,
+        offload_to_cpu: bool = False,
+        node_local_group: Any = None,
+        node_src_rank: int | None = None,
+        is_node_encoder_owner: bool = True,
+    ) -> None:
+        for mod in (image_vae, audio_vae):
+            if isinstance(mod, nn.Module):
+                mod.eval().requires_grad_(False)
+        self.image_vae = image_vae
+        self.audio_vae = audio_vae
+        self.custom_encoder = custom_encoder
+        self.offload_to_cpu = bool(offload_to_cpu)
+        self._node_local_group = node_local_group
+        self._node_src_rank = node_src_rank
+        self._is_node_encoder_owner = bool(is_node_encoder_owner)
+        self.encode_calls = 0
+        self.total_encode_seconds = 0.0
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_root: str | Path,
+        *,
+        device: torch.device | str = "cpu",
+        offload_to_cpu: bool = False,
+        node_local_group: Any = None,
+        node_src_rank: int | None = None,
+        is_node_encoder_owner: bool = True,
+    ) -> Magi2ReferenceVAEEncoder:
+        if not is_node_encoder_owner:
+            return cls(
+                offload_to_cpu=offload_to_cpu,
+                node_local_group=node_local_group,
+                node_src_rank=node_src_rank,
+                is_node_encoder_owner=False,
+            )
+        from vllm_omni.diffusion.models.magi2.ear_vae import EARVAE
+        from vllm_omni.diffusion.models.magi2.pipeline import _use_reference_latent_scale
+        from vllm_omni.diffusion.models.magi2.vae_parallel import load_wan_vae
+
+        root = Path(model_root).expanduser().resolve()
+        wan_ckpt = root / "vae" / "Wan2.2_VAE.pth"
+        ear_dir = root / "ear_vae"
+        if not wan_ckpt.is_file():
+            raise FileNotFoundError(f"MAGI-2 R2V requires Wan2.2 VAE checkpoint at {wan_ckpt}.")
+        if not ear_dir.is_dir():
+            raise FileNotFoundError(f"MAGI-2 R2V requires EAR VAE directory at {ear_dir}.")
+
+        image_vae = load_wan_vae(str(wan_ckpt), device=str(device))
+        _use_reference_latent_scale(image_vae)
+        image_vae.eval().requires_grad_(False)
+        audio_vae = EARVAE.from_pretrained(str(ear_dir), device=str(device))
+        audio_vae.eval().requires_grad_(False)
+        return cls(
+            image_vae=image_vae,
+            audio_vae=audio_vae,
+            offload_to_cpu=offload_to_cpu,
+            node_local_group=node_local_group,
+            node_src_rank=node_src_rank,
+            is_node_encoder_owner=True,
+        )
+
+    def _encode_one_uncached(self, spec_obj: dict[str, Any], dev: torch.device) -> Magi2References:
+        t0 = time.perf_counter()
+        if self.custom_encoder is not None:
+            refs = self.custom_encoder(spec_obj, dev)
+            if not isinstance(refs, Magi2References):
+                raise TypeError(f"custom ref_vae_encoder must return Magi2References, got {type(refs)!r}.")
+            self.encode_calls += 1
+            self.total_encode_seconds += time.perf_counter() - t0
+            return refs.to(dev)
+
+        from vllm_omni.diffusion.models.magi2.references import (
+            build_reference_groups,
+            load_reference_audio,
+            prepare_reference_image,
+            prepare_reference_video,
+            split_groups,
+        )
+
+        groups = build_reference_groups(
+            spec_obj.get("images") or [],
+            spec_obj.get("videos") or [],
+            spec_obj.get("audios") or [],
+            spec_obj.get("reference_groups"),
+        )
+        images, videos, audios, parents, own_track = split_groups(groups)
+
+        ref_images: list[torch.Tensor] = []
+        ref_videos: list[torch.Tensor] = []
+        ref_audios: list[torch.Tensor] = []
+
+        with torch.no_grad():
+            if images or videos:
+                _assert_frozen_eval(self.image_vae)
+                moved = False
+                if self.offload_to_cpu and isinstance(self.image_vae, nn.Module) and dev.type == "cuda":
+                    self.image_vae.to(dev)
+                    moved = True
+                try:
+                    for img in images:
+                        frames = prepare_reference_image(img)
+                        pixels = torch.as_tensor(frames, device=dev).permute(3, 0, 1, 2).unsqueeze(0)
+                        pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
+                        lat = self.image_vae.encode_video(pixels, use_sample=False)[0].detach().clone().float()
+                        if not torch.isfinite(lat).all():
+                            raise FloatingPointError("Wan2.2 VAE returned nonfinite ref_image latent.")
+                        ref_images.append(lat)
+                    for vid in videos:
+                        frames = prepare_reference_video(vid)
+                        pixels = torch.as_tensor(frames, device=dev).permute(3, 0, 1, 2).unsqueeze(0)
+                        pixels = pixels.to(torch.float32).div_(127.5).sub_(1.0)
+                        lat = self.image_vae.encode_video(pixels, use_sample=False)[0].detach().clone().float()
+                        if not torch.isfinite(lat).all():
+                            raise FloatingPointError("Wan2.2 VAE returned nonfinite ref_video latent.")
+                        ref_videos.append(lat)
+                finally:
+                    if moved:
+                        self.image_vae.to("cpu")
+                        torch.cuda.empty_cache()
+
+            if audios:
+                _assert_frozen_eval(self.audio_vae)
+                moved = False
+                if self.offload_to_cpu and isinstance(self.audio_vae, nn.Module) and dev.type == "cuda":
+                    self.audio_vae.to(dev)
+                    moved = True
+                try:
+                    for path, own in zip(audios, own_track, strict=True):
+                        wav = load_reference_audio(path, own_track=own)
+                        lat = self.audio_vae.encode(torch.from_numpy(wav).to(dev)).detach().clone().float()
+                        if not torch.isfinite(lat).all():
+                            raise FloatingPointError("EAR VAE returned nonfinite ref_audio latent.")
+                        ref_audios.append(lat)
+                finally:
+                    if moved:
+                        self.audio_vae.to("cpu")
+                        torch.cuda.empty_cache()
+
+        self.encode_calls += 1
+        self.total_encode_seconds += time.perf_counter() - t0
+        return Magi2References(audios=ref_audios, images=ref_images, videos=ref_videos, audio_parents=parents).to(dev)
+
+    def encode_batch(
+        self,
+        specs: Sequence[tuple[str, dict[str, Any] | None]],
+        device: torch.device | str,
+    ) -> list[Magi2References | None]:
+        """Encode reference latents for a batch, deduplicating by ``ref_digest`` within the batch."""
+        dev = torch.device(device)
+        if self._node_local_group is not None:
+            import torch.distributed as dist
+
+            world_local = dist.get_world_size(self._node_local_group)
+            gathered: list[list[tuple[str, dict[str, Any] | None]] | None] = [None] * world_local
+            dist.all_gather_object(gathered, list(specs), group=self._node_local_group)
+            if self._is_node_encoder_owner:
+                encoded_cpu: dict[str, dict[str, Any]] = {}
+                for rank_specs in gathered:
+                    for digest, spec_obj in rank_specs or ():
+                        if spec_obj is not None and digest not in encoded_cpu:
+                            encoded_cpu[digest] = self._encode_one_uncached(spec_obj, dev).to_cpu_dict()
+            else:
+                encoded_cpu = None
+            box = [encoded_cpu]
+            dist.broadcast_object_list(box, src=self._node_src_rank, group=self._node_local_group)
+            shared_cpu: dict[str, dict[str, Any]] = box[0]
+            return [
+                (Magi2References.from_cpu_dict(shared_cpu[digest], dev) if spec_obj is not None else None)
+                for digest, spec_obj in specs
+            ]
+
+        local_map: dict[str, Magi2References] = {}
+        out: list[Magi2References | None] = []
+        for digest, spec_obj in specs:
+            if spec_obj is None:
+                out.append(None)
+                continue
+            if digest not in local_map:
+                local_map[digest] = self._encode_one_uncached(spec_obj, dev)
+            out.append(local_map[digest])
+        return out
+
+
 def _resolve_text_encoder_path(model_config: Any) -> Path | None:
     override_cfg = getattr(model_config, "override_config", None) or {}
     if isinstance(override_cfg, Mapping) and override_cfg.get("text_encoder_path"):
@@ -424,6 +927,29 @@ def _resolve_text_encoder_path(model_config: Any) -> Path | None:
             if (candidate / "config.json").is_file():
                 return candidate
     return None
+
+
+def _init_node_local_group_if_needed() -> tuple[Any, int | None, bool]:
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        return None, None, True
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+    local_world_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", os.environ.get("LOCAL_WORLD_SIZE", "1")))
+    local_rank = int(
+        os.environ.get("SLURM_LOCALID", os.environ.get("LOCAL_RANK", str(rank % max(1, local_world_size))))
+    )
+    num_nodes = max(1, world_size // max(1, local_world_size))
+    my_node = rank // max(1, local_world_size)
+    node_group = None
+    node_src = my_node * local_world_size
+    for n_idx in range(num_nodes):
+        ranks = list(range(n_idx * local_world_size, min(world_size, (n_idx + 1) * local_world_size)))
+        grp = dist.new_group(ranks=ranks)
+        if n_idx == my_node:
+            node_group = grp
+    return node_group, node_src, (local_rank == 0)
 
 
 def get_or_init_magi2_text_encoder(engine: Any, device: torch.device) -> Magi2OnlineTextEncoder:
@@ -455,29 +981,13 @@ def get_or_init_magi2_text_encoder(engine: Any, device: torch.device) -> Magi2On
         else None
     )
     if raw_te_dev == "cuda_offload_node0":
-        import os
-        import torch.distributed as dist
-
-        if dist.is_initialized():
-            world_size = dist.get_world_size()
-            rank = dist.get_rank()
-            local_world_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", os.environ.get("LOCAL_WORLD_SIZE", "1")))
-            local_rank = int(os.environ.get("SLURM_LOCALID", os.environ.get("LOCAL_RANK", str(rank % max(1, local_world_size)))))
-            num_nodes = max(1, world_size // max(1, local_world_size))
-            my_node = rank // max(1, local_world_size)
-            node_group = None
-            node_src = my_node * local_world_size
-            for n_idx in range(num_nodes):
-                ranks = list(range(n_idx * local_world_size, min(world_size, (n_idx + 1) * local_world_size)))
-                grp = dist.new_group(ranks=ranks)
-                if n_idx == my_node:
-                    node_group = grp
-            is_owner = local_rank == 0
-            if is_owner:
-                base_wrap = Magi2OnlineTextEncoder.from_pretrained(encoder_path, device="cpu", dtype=torch.bfloat16)
-                enc_mod = base_wrap.encoder
-            else:
-                enc_mod = None
+        node_group, node_src, is_owner = _init_node_local_group_if_needed()
+        if node_group is not None:
+            enc_mod = (
+                Magi2OnlineTextEncoder.from_pretrained(encoder_path, device="cpu", dtype=torch.bfloat16).encoder
+                if is_owner
+                else None
+            )
             wrapped = Magi2OnlineTextEncoder(
                 enc_mod,
                 offload_to_cpu=True,
@@ -499,25 +1009,80 @@ def get_or_init_magi2_text_encoder(engine: Any, device: torch.device) -> Magi2On
     return wrapped
 
 
-def _extract_raw_prompts_from_batch(micro_batch: TensorDict | Mapping[str, Any]) -> list[str] | None:
+def get_or_init_magi2_ref_vae_encoder(engine: Any, device: torch.device) -> Magi2ReferenceVAEEncoder:
+    """Return the actor-owned frozen on-demand R2V reference VAE encoder, initializing lazily if needed."""
+    existing = getattr(engine, "_magi2_ref_vae_encoder", None)
+    if existing is not None:
+        return existing
+
+    override_cfg = getattr(engine.model_config, "override_config", None) or {}
+    if isinstance(override_cfg, Mapping) and override_cfg.get("ref_vae_encoder") is not None:
+        enc_obj = override_cfg["ref_vae_encoder"]
+        wrapped = (
+            enc_obj
+            if isinstance(enc_obj, Magi2ReferenceVAEEncoder)
+            else Magi2ReferenceVAEEncoder(custom_encoder=enc_obj)
+        )
+        engine._magi2_ref_vae_encoder = wrapped
+        return wrapped
+
+    model_root = getattr(engine.model_config, "local_path", None) or getattr(engine.model_config, "path", None)
+    if not model_root:
+        raise FileNotFoundError("MAGI-2 R2V reference encoding requires actor_rollout_ref.model.path.")
+    raw_dev = (
+        str(override_cfg["text_encoder_device"])
+        if isinstance(override_cfg, Mapping) and override_cfg.get("text_encoder_device")
+        else None
+    )
+    if raw_dev == "cuda_offload_node0":
+        te = getattr(engine, "_magi2_text_encoder", None)
+        if te is not None and te._node_local_group is not None:
+            node_group, node_src, is_owner = te._node_local_group, te._node_src_rank, te._is_node_encoder_owner
+        else:
+            node_group, node_src, is_owner = _init_node_local_group_if_needed()
+        wrapped = Magi2ReferenceVAEEncoder.from_pretrained(
+            model_root,
+            device="cpu",
+            offload_to_cpu=True,
+            node_local_group=node_group,
+            node_src_rank=node_src,
+            is_node_encoder_owner=is_owner,
+        )
+    elif raw_dev == "cuda_offload":
+        wrapped = Magi2ReferenceVAEEncoder.from_pretrained(model_root, device="cpu", offload_to_cpu=True)
+    else:
+        target_dev = torch.device(raw_dev) if raw_dev else device
+        wrapped = Magi2ReferenceVAEEncoder.from_pretrained(model_root, device=target_dev, offload_to_cpu=False)
+    engine._magi2_ref_vae_encoder = wrapped
+    return wrapped
+
+
+def _extract_non_tensor_list(micro_batch: TensorDict | Mapping[str, Any], key: str) -> list[Any] | None:
     raw = None
     if isinstance(micro_batch, TensorDict):
-        if "raw_prompt" in micro_batch.keys():
-            raw = micro_batch["raw_prompt"]
+        if key in micro_batch.keys():
+            raw = micro_batch[key]
         else:
-            raw = tu.get_non_tensor_data(micro_batch, "raw_prompt", default=None)
+            raw = tu.get_non_tensor_data(micro_batch, key, default=None)
     else:
-        raw = micro_batch.get("raw_prompt")
+        raw = micro_batch.get(key)
     if raw is None:
         return None
     if hasattr(raw, "tolist"):
-        prompts = [str(x) for x in raw.tolist()]
-    elif isinstance(raw, str):
-        prompts = [raw]
-    elif isinstance(raw, Sequence):
-        prompts = [str(x) for x in raw]
-    else:
-        prompts = [str(raw)]
+        vals = raw.tolist()
+        return vals if isinstance(vals, list) else [vals]
+    if isinstance(raw, str):
+        return [raw]
+    if isinstance(raw, Sequence):
+        return list(raw)
+    return [raw]
+
+
+def _extract_raw_prompts_from_batch(micro_batch: TensorDict | Mapping[str, Any]) -> list[str] | None:
+    vals = _extract_non_tensor_list(micro_batch, "raw_prompt")
+    if vals is None:
+        return None
+    prompts = [str(x) for x in vals]
     if isinstance(micro_batch, TensorDict) and micro_batch.batch_size:
         expected = int(micro_batch.batch_size[0])
         if len(prompts) != expected:
@@ -550,3 +1115,97 @@ def resolve_batch_prompt_embeds(
         )
     encoder = get_or_init_magi2_text_encoder(engine, device)
     return encoder.encode_batch(raw_prompts, device=device)
+
+
+def resolve_batch_conditions(
+    engine: Any,
+    micro_batch: TensorDict,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor | None, list[Magi2References | None], list[str]]:
+    """Resolve text embeddings plus optional per-sample R2V ``Magi2References`` and digests.
+
+    Zero-overhead off-path for T2VA-only batches: when no sample carries a non-empty
+    ``ref_spec`` or pre-supplied ``ref_latents``, delegates directly to
+    :func:`resolve_batch_prompt_embeds` without initializing reference VAEs.
+    """
+    pre_refs = _extract_non_tensor_list(micro_batch, "ref_latents")
+    raw_specs = _extract_non_tensor_list(micro_batch, "ref_spec")
+    raw_digests = _extract_non_tensor_list(micro_batch, "ref_digest")
+
+    has_spec = raw_specs is not None and any(isinstance(s, str) and s.strip() for s in raw_specs)
+    has_pre_refs = pre_refs is not None and any(r is not None for r in pre_refs)
+
+    if not has_spec and not has_pre_refs:
+        embeds, mask = resolve_batch_prompt_embeds(engine, micro_batch, device)
+        bsz = int(embeds.shape[0])
+        return embeds, mask, [None] * bsz, [""] * bsz
+
+    if has_pre_refs and not has_spec:
+        embeds, mask = resolve_batch_prompt_embeds(engine, micro_batch, device)
+        bsz = int(embeds.shape[0])
+        refs_list = [r.to(device) if isinstance(r, Magi2References) else None for r in pre_refs[:bsz]]
+        digests = [str(d) for d in raw_digests[:bsz]] if raw_digests is not None else [""] * bsz
+        return embeds, mask, refs_list, digests
+
+    # Parse R2V specs and build ordered reference groups for joint Qwen + VAE encoding.
+    assert raw_specs is not None
+    parsed_specs: list[tuple[str, dict[str, Any] | None]] = []
+    groups_list: list[list[dict[str, Any]] | None] = []
+    digests_out: list[str] = []
+
+    build_groups_fn = None
+    for idx, raw_s in enumerate(raw_specs):
+        s = str(raw_s).strip() if raw_s is not None else ""
+        if not s:
+            parsed_specs.append(("", None))
+            groups_list.append(None)
+            digests_out.append("")
+            continue
+        spec_obj = json.loads(s)
+        digest = (
+            str(raw_digests[idx]).strip()
+            if (raw_digests is not None and idx < len(raw_digests) and str(raw_digests[idx]).strip())
+            else hashlib.sha256(s.encode("utf-8")).hexdigest()
+        )
+        parsed_specs.append((digest, spec_obj))
+        digests_out.append(digest)
+        override_cfg = getattr(engine.model_config, "override_config", None) or {}
+        if isinstance(override_cfg, Mapping) and override_cfg.get("ref_vae_encoder") is not None:
+            # Lightweight CPU test encoders pass structured groups directly without filesystem ffmpeg probes.
+            groups_list.append(spec_obj.get("reference_groups") or [spec_obj])
+        else:
+            if build_groups_fn is None:
+                from vllm_omni.diffusion.models.magi2.references import build_reference_groups
+
+                build_groups_fn = build_reference_groups
+            groups_list.append(
+                build_groups_fn(
+                    spec_obj.get("images") or [],
+                    spec_obj.get("videos") or [],
+                    spec_obj.get("audios") or [],
+                    spec_obj.get("reference_groups"),
+                )
+            )
+
+    prompt_embeds, prompt_mask = engine._prepare_prompt_tensor(
+        tu.get(micro_batch, "prompt_embeds"),
+        tu.get(micro_batch, "prompt_embeds_mask"),
+        "prompt_embeds",
+    )
+    if prompt_embeds is not None:
+        embeds = prompt_embeds.to(device=device)
+        mask = prompt_mask.to(device=device) if prompt_mask is not None else None
+    else:
+        raw_prompts = _extract_raw_prompts_from_batch(micro_batch)
+        if not raw_prompts:
+            raise KeyError("MAGI-2 R2V micro-batch requires 'raw_prompt' (or pre-supplied 'prompt_embeds').")
+        encoder = get_or_init_magi2_text_encoder(engine, device)
+        embeds, mask = encoder.encode_batch(raw_prompts, device=device, groups_list=groups_list, digests=digests_out)
+
+    if has_pre_refs:
+        refs_list = [r.to(device) if isinstance(r, Magi2References) else None for r in pre_refs]
+    else:
+        vae_enc = get_or_init_magi2_ref_vae_encoder(engine, device)
+        refs_list = vae_enc.encode_batch(parsed_specs, device=device)
+
+    return embeds, mask, refs_list, digests_out

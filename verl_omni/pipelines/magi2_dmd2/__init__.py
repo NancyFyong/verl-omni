@@ -34,8 +34,13 @@ from .lora_export import (
 from .raw_prompt import (
     MAGI2_QWEN_FEATURE_DIM,
     MAGI2_QWEN_FEATURE_LAYER,
+    Magi2GlobalRatioMixerSampler,
     Magi2OnlineTextEncoder,
+    Magi2ReferenceVAEEncoder,
+    canonicalize_ref_spec,
+    get_or_init_magi2_ref_vae_encoder,
     get_or_init_magi2_text_encoder,
+    resolve_batch_conditions,
     resolve_batch_prompt_embeds,
 )
 from .sampler import (
@@ -48,7 +53,9 @@ from .sampler import (
 )
 from .sequence import (
     MAGI2_SIZES_BY_RESOLUTION,
+    REFERENCE_VIDEO_FPS,
     Magi2GenerationConfig,
+    Magi2References,
     Magi2Sequence,
     resolve_clip_geometry,
 )
@@ -62,7 +69,11 @@ __all__ = [
     "Magi2DMD2",
     "Magi2EulerSchedule",
     "Magi2GenerationConfig",
+    "Magi2GlobalRatioMixerSampler",
     "Magi2OnlineTextEncoder",
+    "Magi2ReferenceVAEEncoder",
+    "Magi2References",
+    "REFERENCE_VIDEO_FPS",
     "Magi2PromptCacheDataset",
     "Magi2RawPromptDataset",
     "Magi2Scheduler",
@@ -74,6 +85,9 @@ __all__ = [
     "get_or_init_magi2_text_encoder",
     "magi2_prompt_cache_collate_fn",
     "magi2_raw_prompt_collate_fn",
+    "canonicalize_ref_spec",
+    "get_or_init_magi2_ref_vae_encoder",
+    "resolve_batch_conditions",
     "resolve_batch_prompt_embeds",
     "resolve_clip_geometry",
     "resolve_magi2_architecture",
