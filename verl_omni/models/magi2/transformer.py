@@ -675,8 +675,12 @@ class Magi2ForTraining(NonDiffusersModelBase):
                             ckpt_kwargs = _ckpt_kwargs_for_layer(l_idx, cur_streams.is_cuda)
                             with ctx:
                                 cur_streams = self._checkpointed_call(lyr, cur_streams, order, trig, **ckpt_kwargs)
+                            if hasattr(lyr, "reshard"):
+                                lyr.reshard()
                         else:
                             cur_streams = lyr(cur_streams, order, trig)
+                            if not inner_grad and hasattr(lyr, "reshard"):
+                                lyr.reshard()
                     return cur_streams
 
                 outer_ctx = (
