@@ -19,6 +19,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -30,6 +31,7 @@ from omegaconf import DictConfig
 from tensordict import TensorDict
 from torch import nn
 from torch.utils.data import Dataset, Sampler
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available
 from verl.utils.tensor import tensordict_utils as tu
 
 from .sequence import Magi2References
@@ -167,7 +169,7 @@ def _as_media_list(value: Any) -> list[Any]:
         return [stripped]
     if isinstance(value, np.ndarray):
         return value.tolist()
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, list | tuple):
         return [x for x in value if x is not None and str(x).strip() != ""]
     return [value]
 
@@ -200,6 +202,40 @@ def _resolve_media_items(items: list[Any], media_root: Path | None) -> list[Any]
         else:
             resolved.append(item)
     return resolved
+
+
+def _omni_r2v_inputs(row: Mapping[str, Any], prompt: str) -> tuple[dict[str, Any], str]:
+    """Map Omni-R2V assets in input order; Figure/Video indices are one-based within each kind."""
+    sample = row.get("sample_id")
+    paths: dict[str, list[str]] = {"image": [], "video": []}
+    groups = []
+    for group in row.get("inputs") or []:
+        assets = group.get("assets") if isinstance(group, Mapping) else None
+        if not assets:
+            raise ValueError(f"Omni-R2V sample {sample!r} has an empty reference group.")
+        for asset in assets:
+            if not isinstance(asset, Mapping):
+                raise ValueError(f"Omni-R2V sample {sample!r} has an invalid asset.")
+            kind = asset.get("modality")
+            path = asset.get("rel_path")
+            if kind not in paths or not isinstance(path, str) or not path.strip():
+                raise ValueError(f"Omni-R2V sample {sample!r} requires image/video assets with rel_path.")
+            rel = Path(path)
+            if rel.is_absolute() or ".." in rel.parts or rel == Path(row.get("target") or ""):
+                raise ValueError(f"Omni-R2V sample {sample!r} has an invalid or target reference: {path!r}.")
+            groups.append({kind: len(paths[kind])})
+            paths[kind].append(path)
+    if not groups:
+        raise ValueError(f"Omni-R2V sample {sample!r} has no reference assets.")
+
+    def slot(match: re.Match[str]) -> str:
+        name, index = match[1].lower(), int(match[2])
+        if not 1 <= index <= len(paths["image" if name == "figure" else "video"]):
+            raise ValueError(f"Omni-R2V sample {sample!r} references a missing slot {match[0]}.")
+        return f"{name}_{index}"
+
+    refs = {"images": paths["image"], "videos": paths["video"], "reference_groups": groups}
+    return refs, re.sub(r"<(Figure|Video)\s+(\d+)>", slot, prompt)
 
 
 def canonicalize_ref_spec(row: Mapping[str, Any], *, media_root: Path | None = None) -> tuple[str, str]:
@@ -249,7 +285,9 @@ class Magi2RawPromptDataset(Dataset):
 
     Reads ``.parquet``, ``.jsonl``, ``.json``, ``.csv``, or ``.txt`` prompt manifests directly
     without requiring any precomputed text-embedding cache. Supports optional ``r2v_train_files``
-    in ``config`` (or mixed T2VA/R2V rows in ``data_files``) and tracks ``t2va_indices`` /
+    in ``config`` (or mixed T2VA/R2V rows in ``data_files``). For native Omni-R2V JSONL,
+    set ``r2v_media_root`` to the extracted dataset root and ``prompt_key`` to ``prompt_en``
+    (default) or ``prompt_cn``. Only input assets are used. Tracks ``t2va_indices`` /
     ``r2v_indices`` for :class:`Magi2GlobalRatioMixerSampler`.
     """
 
@@ -270,22 +308,30 @@ class Magi2RawPromptDataset(Dataset):
         media_root = Path(os.path.expanduser(str(raw_media_root))).resolve() if raw_media_root else None
 
         all_paths = _expand_input_paths(data_files)
-        if r2v_files:
-            all_paths.extend(_expand_input_paths(r2v_files))
+        ref_paths = _expand_input_paths(r2v_files) if r2v_files else []
 
         records: list[dict[str, Any]] = []
         t2va_indices: list[int] = []
         r2v_indices: list[int] = []
-        for path in all_paths:
+        for path in all_paths + ref_paths:
+            requires_refs = path in ref_paths
             for row in _read_rows_from_file(path):
-                prompt = _extract_prompt(row, prompt_key)
                 uid = _extract_uid(row, len(records))
-                ref_spec, ref_digest = canonicalize_ref_spec(row, media_root=media_root)
+                if "inputs" in row and ("prompt_en" in row or "prompt_cn" in row) and not row.get("ref_spec"):
+                    language = "prompt_en" if row.get("prompt_en") else "prompt_cn"
+                    prompt = _extract_prompt(row, prompt_key if prompt_key in row else language)
+                    media, prompt = _omni_r2v_inputs(row, prompt)
+                else:
+                    prompt = _extract_prompt(row, prompt_key)
+                    media = row
+                ref_spec, ref_digest = canonicalize_ref_spec(media, media_root=media_root)
+                if requires_refs and not ref_spec:
+                    raise ValueError(f"Missing reference media in r2v_train_files: {path}, uid={uid!r}.")
                 modality_mode = "r2v" if ref_spec else "t2va"
                 entry: dict[str, Any] = {
                     "raw_prompt": prompt,
                     "uid": uid,
-                    "task": str(row.get("task", "") or ""),
+                    "task": str(row.get("task") or row.get("subtask") or ""),
                     "source": str(row.get("source", "") or row.get("source_dataset", "") or ""),
                     "modality_mode": modality_mode,
                     "ref_spec": ref_spec,
@@ -390,7 +436,9 @@ class Magi2GlobalRatioMixerSampler(Sampler[int]):
         self.r2v_ratio = float(cfg_ratio)
         if not (0.0 <= self.r2v_ratio <= 1.0):
             raise ValueError(f"r2v_ratio must lie in [0, 1], got {self.r2v_ratio!r}.")
-        self.seed = int(_cfg_get(data_config, "seed", 42) if seed is None else seed)
+        if seed is None:
+            seed = _cfg_get(data_config, "seed", None)
+        self.seed = 42 if seed is None else int(seed)
 
         self.t2va_pool = list(getattr(data_source, "t2va_indices", []))
         self.r2v_pool = list(getattr(data_source, "r2v_indices", []))
@@ -632,8 +680,9 @@ class Magi2OnlineTextEncoder:
         dev: torch.device,
     ) -> dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]]:
         out: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        on_gpu = is_cuda_available and dev.type == get_device_name()
         moved = False
-        if self.offload_to_cpu and isinstance(self.encoder, nn.Module) and dev.type == "cuda":
+        if self.offload_to_cpu and isinstance(self.encoder, nn.Module) and on_gpu:
             self.encoder.to(dev)
             moved = True
         try:
@@ -645,7 +694,7 @@ class Magi2OnlineTextEncoder:
         finally:
             if moved:
                 self.encoder.to("cpu")
-                torch.cuda.empty_cache()
+                get_torch_device().empty_cache()
         return out
 
     def _encode_list(
@@ -867,11 +916,12 @@ class Magi2ReferenceVAEEncoder:
         ref_videos: list[torch.Tensor] = []
         ref_audios: list[torch.Tensor] = []
 
+        on_gpu = is_cuda_available and dev.type == get_device_name()
         with torch.no_grad():
             if images or videos:
                 _assert_frozen_eval(self.image_vae)
                 moved = False
-                if self.offload_to_cpu and isinstance(self.image_vae, nn.Module) and dev.type == "cuda":
+                if self.offload_to_cpu and isinstance(self.image_vae, nn.Module) and on_gpu:
                     self.image_vae.to(dev)
                     moved = True
                 try:
@@ -895,12 +945,12 @@ class Magi2ReferenceVAEEncoder:
                 finally:
                     if moved:
                         self.image_vae.to("cpu")
-                        torch.cuda.empty_cache()
+                        get_torch_device().empty_cache()
 
             if audios:
                 _assert_frozen_eval(self.audio_vae)
                 moved = False
-                if self.offload_to_cpu and isinstance(self.audio_vae, nn.Module) and dev.type == "cuda":
+                if self.offload_to_cpu and isinstance(self.audio_vae, nn.Module) and on_gpu:
                     self.audio_vae.to(dev)
                     moved = True
                 try:
@@ -913,7 +963,7 @@ class Magi2ReferenceVAEEncoder:
                 finally:
                     if moved:
                         self.audio_vae.to("cpu")
-                        torch.cuda.empty_cache()
+                        get_torch_device().empty_cache()
 
         self.encode_calls += 1
         self.total_encode_seconds += time.perf_counter() - t0
@@ -981,20 +1031,27 @@ def _init_node_local_group_if_needed() -> tuple[Any, int | None, bool]:
         return None, None, True
     world_size = dist.get_world_size()
     rank = dist.get_rank()
-    local_world_size = int(os.environ.get("SLURM_NTASKS_PER_NODE", os.environ.get("LOCAL_WORLD_SIZE", "1")))
-    local_rank = int(
-        os.environ.get("SLURM_LOCALID", os.environ.get("LOCAL_RANK", str(rank % max(1, local_world_size))))
+    # Ray workers inherit the launcher task's Slurm IDs, not the GPU worker's local rank.
+    local_size = int(
+        os.environ.get("RAY_LOCAL_WORLD_SIZE")
+        or os.environ.get("LOCAL_WORLD_SIZE")
+        or os.environ.get("SLURM_NTASKS_PER_NODE", "1")
     )
-    num_nodes = max(1, world_size // max(1, local_world_size))
-    my_node = rank // max(1, local_world_size)
+    if local_size < 1:
+        raise ValueError("MAGI-2 node-local encoder requires a positive local world size.")
     node_group = None
-    node_src = my_node * local_world_size
-    for n_idx in range(num_nodes):
-        ranks = list(range(n_idx * local_world_size, min(world_size, (n_idx + 1) * local_world_size)))
-        grp = dist.new_group(ranks=ranks)
-        if n_idx == my_node:
-            node_group = grp
-    return node_group, node_src, (local_rank == 0)
+    node_src = rank // local_size * local_size
+    for start in range(0, world_size, local_size):
+        group = dist.new_group(ranks=list(range(start, min(world_size, start + local_size))))
+        if start == node_src:
+            node_group = group
+    return node_group, node_src, rank == node_src
+
+
+def _encoder_group(engine: Any) -> tuple[Any, int | None, bool]:
+    if not hasattr(engine, "_magi2_encoder_group"):
+        engine._magi2_encoder_group = _init_node_local_group_if_needed()
+    return engine._magi2_encoder_group
 
 
 def get_or_init_magi2_text_encoder(engine: Any, device: torch.device) -> Magi2OnlineTextEncoder:
@@ -1026,7 +1083,7 @@ def get_or_init_magi2_text_encoder(engine: Any, device: torch.device) -> Magi2On
         else None
     )
     if raw_te_dev == "cuda_offload_node0":
-        node_group, node_src, is_owner = _init_node_local_group_if_needed()
+        node_group, node_src, is_owner = _encoder_group(engine)
         if node_group is not None:
             enc_mod = (
                 Magi2OnlineTextEncoder.from_pretrained(encoder_path, device="cpu", dtype=torch.bfloat16).encoder
@@ -1084,7 +1141,7 @@ def get_or_init_magi2_ref_vae_encoder(engine: Any, device: torch.device) -> Magi
         if te is not None and te._node_local_group is not None:
             node_group, node_src, is_owner = te._node_local_group, te._node_src_rank, te._is_node_encoder_owner
         else:
-            node_group, node_src, is_owner = _init_node_local_group_if_needed()
+            node_group, node_src, is_owner = _encoder_group(engine)
         wrapped = Magi2ReferenceVAEEncoder.from_pretrained(
             model_root,
             device="cpu",
@@ -1180,7 +1237,7 @@ def resolve_batch_conditions(
     raw_digests = _extract_non_tensor_list(micro_batch, "ref_digest")
 
     has_spec = raw_specs is not None and any(isinstance(s, str) and s.strip() for s in raw_specs)
-    has_pre_refs = pre_refs is not None and any(r is not None for r in pre_refs)
+    override_cfg = getattr(engine.model_config, "override_config", None) or {}
 
     parsed_specs: list[tuple[str, dict[str, Any] | None]] = []
     groups_list: list[list[dict[str, Any]] | None] = []
@@ -1188,7 +1245,6 @@ def resolve_batch_conditions(
 
     if has_spec:
         assert raw_specs is not None
-        override_cfg = getattr(engine.model_config, "override_config", None) or {}
         use_custom_vae = isinstance(override_cfg, Mapping) and override_cfg.get("ref_vae_encoder") is not None
         build_groups_fn = None
         for idx, raw_s in enumerate(raw_specs):
@@ -1228,8 +1284,8 @@ def resolve_batch_conditions(
         tu.get(micro_batch, "prompt_embeds_mask"),
         "prompt_embeds",
     )
-    te_encoder = None
     if prompt_embeds is not None:
+        te_encoder = getattr(engine, "_magi2_text_encoder", None)
         embeds = prompt_embeds.to(device=device)
         mask = prompt_mask.to(device=device) if prompt_mask is not None else None
     else:
@@ -1249,12 +1305,16 @@ def resolve_batch_conditions(
         parsed_specs = [("", None)] * bsz
         digests_out = [str(d) for d in raw_digests[:bsz]] if raw_digests is not None else [""] * bsz
 
-    local_needs_vae = bool(has_spec and not has_pre_refs)
+    cached = pre_refs if pre_refs is not None else [None] * bsz
+    pending = [
+        ("", None) if isinstance(ref, Magi2References) and ref.has_refs else spec
+        for ref, spec in zip(cached, parsed_specs, strict=True)
+    ]
+    local_needs_vae = any(spec is not None for _, spec in pending)
     node_needs_vae = local_needs_vae
     node_group = getattr(te_encoder, "_node_local_group", None)
-    if node_group is None:
-        existing_te = getattr(engine, "_magi2_text_encoder", None)
-        node_group = getattr(existing_te, "_node_local_group", None)
+    if node_group is None and _cfg_get(override_cfg, "text_encoder_device", None) == "cuda_offload_node0":
+        node_group, _, _ = _encoder_group(engine)
     if node_group is not None:
         import torch.distributed as dist
 
@@ -1263,12 +1323,13 @@ def resolve_batch_conditions(
         dist.all_gather_object(flags, local_needs_vae, group=node_group)
         node_needs_vae = any(flags)
 
-    if has_pre_refs:
-        refs_list = [r.to(device) if isinstance(r, Magi2References) else None for r in pre_refs[:bsz]]
-    elif node_needs_vae:
+    # Even ranks with only cached references must join the owner's gather and broadcast.
+    refs_list = [None] * bsz
+    if node_needs_vae:
         vae_enc = get_or_init_magi2_ref_vae_encoder(engine, device)
-        refs_list = vae_enc.encode_batch(parsed_specs, device=device)
-    else:
-        refs_list = [None] * bsz
+        refs_list = vae_enc.encode_batch(pending, device=device)
+    for idx, ref in enumerate(cached):
+        if isinstance(ref, Magi2References) and ref.has_refs:
+            refs_list[idx] = ref.to(device)
 
     return embeds, mask, refs_list, digests_out

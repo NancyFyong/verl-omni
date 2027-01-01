@@ -225,6 +225,7 @@ class _FakeDMD2Engine:
         self.ulysses_sequence_parallel_size = 1
         self.engine_config = SimpleNamespace(strategy="fsdp2")
         self.optimizer_config = SimpleNamespace(lr=lr, betas=(0.0, 0.999), weight_decay=0.01)
+
         class _Cfg(dict):
             __getattr__ = dict.__getitem__
 

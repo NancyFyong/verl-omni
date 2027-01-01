@@ -58,6 +58,7 @@ from verl_omni.pipelines.magi2_anyflow2 import (
     velocity_to_score,
 )
 from verl_omni.pipelines.magi2_dmd2 import MAGI2_DEFAULT_LORA_TARGET_MODULES
+from verl_omni.pipelines.magi2_dmd2.sequence import Magi2References
 from verl_omni.pipelines.model_base import DiffusionModelBase
 from verl_omni.trainer.diffusion.diffusion_algos import get_diffusion_loss_fn
 from verl_omni.utils.config import validate_config
@@ -327,6 +328,43 @@ def test_four_step_readout_round_trip(tmp_path):
         actual = hidden @ folded.transpose(1, 2)
         torch.testing.assert_close(actual - base, continuous - base, atol=4e-6, rtol=2e-5)
         assert ((actual - base).abs().amax(dim=(1, 2)) > 1e-3).all()
+
+
+def test_serial_anyflow_readouts_restore_both_projections(tmp_path: Path) -> None:
+    from tools.consistency_checking.magi2.anyflow import bind_four_steps
+
+    spec, weights, heads = _export_inputs()
+    path = tmp_path / "heads.safetensors"
+    save_readouts(path, weights, heads, base_id="tiny", revision="abc")
+    expected = load_readouts(path, weights, spec, base_id="tiny", revision="abc")
+
+    class TinyTransformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.post_adapter = nn.Module()
+            for name, weight in zip(("video", "audio"), weights, strict=True):
+                layer = nn.Linear(spec.width, len(weight), bias=False)
+                layer.weight = nn.Parameter(weight.clone())
+                self.post_adapter.add_module(f"final_linear_{name}", layer)
+
+        def prepare_metadata(self):
+            return None
+
+        def forward(self, hidden):
+            return self.post_adapter.final_linear_video(hidden), self.post_adapter.final_linear_audio(hidden)
+
+    model = TinyTransformer().eval()
+    original = list(model.parameters())
+    steps = bind_four_steps(model, path, spec, base_id="tiny", revision="abc")
+    hidden = torch.randn(3, spec.width)
+    assert len(steps) == 4
+    for index, step in enumerate(steps):
+        for actual, folded in zip(step(hidden), expected, strict=True):
+            torch.testing.assert_close(actual, hidden @ folded[index].T)
+    with pytest.raises(TypeError):
+        steps[-1]()
+    for param, initial, weight in zip(model.parameters(), original, weights, strict=True):
+        assert param is initial and torch.equal(param, weight)
 
 
 def test_readout_rejects_wrong_base_missing_swapped_or_doubled_projections(tmp_path):
@@ -624,6 +662,9 @@ def _make_anyflow_batch(rank: int, step_idx: int, *, warmup_iters: int = 200) ->
         [f"alpha motion r{rank} s{step_idx}", f"beta audio visual scene r{rank} s{step_idx} extra"]
     )
     batch["uid"] = NonTensorStack.from_list([f"uid_{rank}_{step_idx}_0", f"uid_{rank}_{step_idx}_1"])
+    if step_idx == 1 and rank == 1:
+        refs = Magi2References(images=[torch.ones(48, 1, 2, 2)])
+        batch["ref_latents"] = NonTensorStack.from_list([refs, None])
     tu.assign_non_tensor(
         batch,
         micro_batch_size_per_gpu=1,
@@ -672,9 +713,20 @@ def _run_anyflow_fsdp2_rank(rank: int, workdir: Path) -> None:
                 return eng.train_batch(batch, loss_fn)
 
         # Step 1 (zero-based i=0, warmup=200 -> pure regression, power EMA beta=0, fake 1:1 update, next_step=1).
+        fake_lora = [p for n, p in engine.module.named_parameters() if ".lora_B.fake." in n]
+        assert fake_lora
+        initial = [p.to_local().detach().clone() for p in fake_lora]
         out1 = _step(engine, 1, warmup_iters=200)
+        student_params = {id(p) for group in engine.optimizer.param_groups for p in group["params"]}
+        fake_optimizer = engine.aux_optimizers["fake"]
+        fake_params = {id(p) for group in fake_optimizer.param_groups for p in group["params"]}
+        assert student_params.isdisjoint(fake_params)
+        assert all(p in fake_optimizer.state for p in fake_lora)
+        assert any(not torch.equal(p.to_local(), old) for p, old in zip(fake_lora, initial, strict=True))
         m1 = out1["metrics"]
         assert m1["anyflow/dm_active"] == [0.0, 0.0]
+        assert m1["r2v/rank_ref_rows_max"] == [4.0 * rank]
+        assert m1["r2v/fake/rank_ref_rows_max"] == [4.0 * rank]
         assert m1["anyflow/ema_beta"][0] == pytest.approx(0.0)
         assert len(m1["anyflow/fake_grad_norm"]) == 1
         assert engine._anyflow_state.student_slots[0].next_step == 1
@@ -730,6 +782,8 @@ def _run_anyflow_fsdp2_rank(rank: int, workdir: Path) -> None:
         out_u_199 = _step(engine, 200, warmup_iters=200)
         out_r_199 = _step(restored, 200, warmup_iters=200)
         assert out_u_199["metrics"]["anyflow/dm_active"] == [0.0, 0.0]
+        for key in ("r2v/rank_ref_rows_mean", "r2v/fake/rank_ref_rows_mean"):
+            assert out_r_199["metrics"][key] == out_u_199["metrics"][key] == [4.0 * rank]
         assert out_r_199["metrics"]["anyflow/student_loss"] == pytest.approx(
             out_u_199["metrics"]["anyflow/student_loss"], rel=1e-5, abs=1e-6
         )

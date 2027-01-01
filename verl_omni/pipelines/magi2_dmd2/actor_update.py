@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 import torch
 from tensordict import TensorDict
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available
 from verl.utils.logger.metric import Metric
 from verl.utils.tensor import tensordict_utils as tu
 from verl.workers.engine.utils import prepare_micro_batches
@@ -31,7 +32,7 @@ from verl_omni.trainer.diffusion.distillation.utils import standard_cfg, velocit
 
 from .raw_prompt import resolve_batch_conditions
 from .sampler import Magi2EulerSchedule, sample_noise, sample_score_timesteps
-from .sequence import Magi2GenerationConfig, Magi2Sequence, resolve_clip_geometry
+from .sequence import Magi2GenerationConfig, Magi2Sequence, rank_workload_metrics, resolve_clip_geometry
 
 __all__ = [
     "after_optimizer_step",
@@ -314,7 +315,6 @@ def _prepare_microbatch(
                     "x0_det_v": velocity_to_x0(cur_v, v_last_v, t_k_v),
                     "x0_det_a": velocity_to_x0(cur_a, v_last_a, t_k_a),
                     "sample_idx": sample_idx,
-                    "is_r2v": bool(sample_refs is not None and sample_refs.has_refs),
                     "ref_digest": ref_digests[sample_idx],
                 }
             )
@@ -501,9 +501,7 @@ def _student_phase(
             engine, sample, x_t_v, t_v_scalar, x_t_a, t_a_scalar, guidance_scale, cfg_norm
         )
         if phase_timings is not None:
-            phase_timings["dmd_teacher_s"] = phase_timings.get("dmd_teacher_s", 0.0) + (
-                time.perf_counter() - t_teach0
-            )
+            phase_timings["dmd_teacher_s"] = phase_timings.get("dmd_teacher_s", 0.0) + (time.perf_counter() - t_teach0)
         with torch.no_grad(), engine.use_adapter("fake"):
             v_fake_v, v_fake_a = sample["seq"].forward(engine.module, x_t_v, t_v_scalar, x_t_a, t_a_scalar)
             fake_x0_v = velocity_to_x0(x_t_v, v_fake_v, t_v_scalar)
@@ -622,9 +620,9 @@ def run_actor_update(
         steps=cfg["sim_steps"], video_shift=cfg["video_shift"], audio_shift=cfg["audio_shift"], device=device
     )
 
-    is_cuda = device.type == "cuda" and torch.cuda.is_available()
-    if is_cuda:
-        torch.cuda.reset_peak_memory_stats(device)
+    gpu = get_torch_device() if is_cuda_available and device.type == get_device_name() else None
+    if gpu is not None:
+        gpu.reset_peak_memory_stats(device)
     phase_timings: dict[str, float] = {
         "dmd_text_enc_s": 0.0,
         "dmd_fake_s": 0.0,
@@ -653,20 +651,18 @@ def run_actor_update(
         for micro_idx, mb in enumerate(micro_batches)
     ]
     prep_s = time.perf_counter() - _t_prep0
-    if rank == 0 and is_cuda:
+    if rank == 0 and gpu is not None:
         print(
             f"[DMD2] update={cfg['update_index']} prepare_mb done in {prep_s:.1f}s "
             f"(text_enc={phase_timings['dmd_text_enc_s']:.1f}s) "
-            f"hbm_alloc={torch.cuda.memory_allocated(device) / 1024**3:.1f}GiB "
-            f"peak={torch.cuda.max_memory_allocated(device) / 1024**3:.1f}GiB",
+            f"hbm_alloc={gpu.memory_allocated(device) / 1024**3:.1f}GiB "
+            f"peak={gpu.max_memory_allocated(device) / 1024**3:.1f}GiB",
             flush=True,
         )
     total_samples = sum(len(samples) for samples in prepared_per_mb)
     metrics: dict[str, list[float]] = defaultdict(list)
-    r2v_samples = sum(1 for samples in prepared_per_mb for s in samples if s.get("is_r2v"))
-    if r2v_samples:
-        metrics["r2v/batch_r2v_samples"].append(float(r2v_samples))
-        metrics["r2v/batch_t2va_samples"].append(float(total_samples - r2v_samples))
+    lengths = [(s["seq"].valid, s["seq"].ref_rows) for samples in prepared_per_mb for s in samples]
+    metrics.update(rank_workload_metrics(lengths))
 
     for fake_step in range(cfg["fake_update_ratio"]):
         _t_f0 = time.perf_counter()
@@ -689,11 +685,11 @@ def run_actor_update(
         fake_dt = time.perf_counter() - _t_f0
         phase_timings["dmd_fake_s"] += fake_dt
         metrics["fake_score/grad_norm"].append(fake_gn)
-        if rank == 0 and is_cuda:
+        if rank == 0 and gpu is not None:
             print(
-                f"[DMD2] update={cfg['update_index']} fake_step={fake_step+1}/{cfg['fake_update_ratio']} "
+                f"[DMD2] update={cfg['update_index']} fake_step={fake_step + 1}/{cfg['fake_update_ratio']} "
                 f"in {fake_dt:.1f}s fake_gn={fake_gn:.4f} "
-                f"peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
+                f"peak={gpu.max_memory_allocated(device) / 1024**3:.1f}GiB",
                 flush=True,
             )
 
@@ -719,8 +715,8 @@ def run_actor_update(
             phase_timings=phase_timings,
         )
     phase_timings["dmd_student_s"] = time.perf_counter() - _t_s0
-    peak_alloc_gib = float(torch.cuda.max_memory_allocated(device) / (1024**3)) if is_cuda else 0.0
-    peak_resv_gib = float(torch.cuda.max_memory_reserved(device) / (1024**3)) if is_cuda else 0.0
+    peak_alloc_gib = float(gpu.max_memory_allocated(device) / (1024**3)) if gpu is not None else 0.0
+    peak_resv_gib = float(gpu.max_memory_reserved(device) / (1024**3)) if gpu is not None else 0.0
     metrics["timing/dmd_text_enc_s"].append(float(phase_timings["dmd_text_enc_s"]))
     metrics["timing/dmd_fake_s"].append(float(phase_timings["dmd_fake_s"]))
     metrics["timing/dmd_student_s"].append(float(phase_timings["dmd_student_s"]))
@@ -728,7 +724,7 @@ def run_actor_update(
     metrics["timing/dmd_teacher_s"].append(float(phase_timings["dmd_teacher_s"]))
     metrics["perf/hbm_peak_alloc_gib"].append(peak_alloc_gib)
     metrics["perf/hbm_peak_reserved_gib"].append(peak_resv_gib)
-    if rank == 0 and is_cuda:
+    if rank == 0 and gpu is not None:
         print(
             f"[DMD2] update={cfg['update_index']} student_phase done in {phase_timings['dmd_student_s']:.1f}s "
             f"(resim={phase_timings['dmd_student_resim_s']:.1f}s teacher={phase_timings['dmd_teacher_s']:.1f}s) "

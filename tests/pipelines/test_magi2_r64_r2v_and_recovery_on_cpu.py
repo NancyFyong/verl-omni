@@ -230,11 +230,20 @@ def test_r2v_sequence_packing_bit_exact_with_vllm_omni_data_proxy():
     assert torch.equal(train_inputs["text"], captured_vllm["text"][: text.shape[0]])
 
 
+def _tiny_model() -> Magi2ForTraining:
+    model = Magi2ForTraining(_tiny_arch())
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith(("W_gate_up", "W_down")):
+                param.normal_(std=0.02)
+    return model
+
+
 def test_r2v_reference_swap_changes_velocity_and_keeps_autograd_on_generated_rows():
     """Swapping reference media at fixed text/noise/t changes velocity; gradients flow only to generated rows."""
     torch.manual_seed(11)
     arch = _tiny_arch()
-    model = Magi2ForTraining(arch).eval()
+    model = _tiny_model().eval()
     cfg = Magi2GenerationConfig(time_channel_dim=16)
 
     grid = (1, 2, 2)
@@ -283,6 +292,50 @@ def test_r2v_online_text_encoder_dedup_by_prompt_and_ref_digest():
     assert mask.all()
 
 
+def test_omni_r2v_slots_follow_input_order_and_never_use_the_target(tmp_path: Path) -> None:
+    row = {
+        "sample_id": "r2v_content_000001",
+        "subtask": "content",
+        "prompt_en": "<Subject 1> in <Figure 2> follows <Video 1> with <Figure 1>",
+        "prompt_cn": "让 <Figure 2> 模仿 <Video 1>",
+        "inputs": [
+            {"role": "subject", "assets": [{"modality": "image", "rel_path": "assets/a.jpg"}]},
+            {"role": "motion", "assets": [{"modality": "video", "rel_path": "assets/b.mp4"}]},
+            {"role": "subject", "assets": [{"modality": "image", "rel_path": "assets/c.jpg"}]},
+        ],
+        "target": "assets/target.mp4",
+    }
+    path = tmp_path / "omni.jsonl"
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    ds = Magi2RawPromptDataset(path, config={"r2v_media_root": str(tmp_path)})
+    assert ds.r2v_indices == [0] and not ds.t2va_indices
+    assert ds[0]["task"] == "content"
+    assert ds[0]["raw_prompt"] == "<Subject 1> in figure_2 follows video_1 with figure_1"
+    assert ds[0]["uid"] == row["sample_id"]
+    assert json.loads(ds[0]["ref_spec"]) == {
+        "images": [str(tmp_path / "assets/a.jpg"), str(tmp_path / "assets/c.jpg")],
+        "videos": [str(tmp_path / "assets/b.mp4")],
+        "audios": [],
+        "reference_groups": [{"image": 0}, {"video": 0}, {"image": 1}],
+    }
+    cn = Magi2RawPromptDataset(path, config={"prompt_key": "prompt_cn"})
+    assert cn[0]["raw_prompt"] == "让 figure_2 模仿 video_1"
+    assert cn[0]["ref_digest"] == ds[0]["ref_digest"]
+    for bad in ({"inputs": []}, {"prompt_en": "<Video 2>"}, {"target": "assets/b.mp4"}):
+        path.write_text(json.dumps(row | bad) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="Omni-R2V"):
+            Magi2RawPromptDataset(path)
+
+
+def test_dedicated_reference_file_cannot_silently_add_t2va(tmp_path: Path) -> None:
+    text = tmp_path / "text.txt"
+    text.write_text("Text only\n", encoding="utf-8")
+    refs = tmp_path / "references.jsonl"
+    refs.write_text('{"uid":"missing","prompt":"Missing image"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="missing"):
+        Magi2RawPromptDataset(text, config={"r2v_train_files": str(refs)})
+
+
 def test_global_70_30_mixer_ratio_loud_empty_guard_and_stateful_dataloader_resume(tmp_path: Path):
     """Verify global 70/30 ratio without microbatch rounding, loud empty R2V refusal, and data.pt resume."""
     t2va_file = tmp_path / "t2va.jsonl"
@@ -309,7 +362,23 @@ def test_global_70_30_mixer_ratio_loud_empty_guard_and_stateful_dataloader_resum
     with pytest.raises(ValueError, match="non-empty R2V pool"):
         Magi2GlobalRatioMixerSampler(t2va_only_ds, r2v_ratio=0.3, seed=42)
 
-    mixed_ds = Magi2RawPromptDataset(t2va_file, config={"r2v_train_files": str(r2v_file)})
+    from omegaconf import OmegaConf
+
+    from verl_omni.utils.dataset.rl_dataset import create_rl_dataset, create_rl_sampler
+
+    module = "pkg://verl_omni.pipelines.magi2_dmd2.raw_prompt"
+    config = OmegaConf.create(
+        {
+            "seed": None,
+            "r2v_train_files": str(r2v_file),
+            "custom_cls": {"path": module, "name": "Magi2RawPromptDataset"},
+            "sampler": {"class_path": module, "class_name": "Magi2GlobalRatioMixerSampler"},
+        }
+    )
+    mixed_ds = create_rl_dataset([str(t2va_file)], config, tokenizer=None, processor=None)
+    mixed_sampler = create_rl_sampler(config, mixed_ds)
+    assert isinstance(mixed_sampler, Magi2GlobalRatioMixerSampler)
+    assert list(mixed_sampler) == list(Magi2GlobalRatioMixerSampler(mixed_ds, seed=42))
     assert len(mixed_ds.t2va_indices) == 70
     assert len(mixed_ds.r2v_indices) == 30
 
@@ -358,7 +427,7 @@ def test_dmd2_fake_update_ratio_5_and_r2v_carry_digest():
     from contextlib import nullcontext
 
     arch = _tiny_arch()
-    model = Magi2ForTraining(arch)
+    model = _tiny_model()
     aux_step_calls: list[str] = []
 
     class _MockEngine:
@@ -433,6 +502,14 @@ def test_dmd2_fake_update_ratio_5_and_r2v_carry_digest():
     out = dmd2_run_update(engine, batch, _dummy_loss)
     assert aux_step_calls == ["fake"] * 5
     assert out["metrics"]["r2v/batch_r2v_samples"] == [1.0]
+    assert out["metrics"]["r2v/rank_ref_rows_max"] == [4.0]
+    batch["ref_spec"] = NonTensorStack.from_list([""])
+    batch["ref_digest"] = NonTensorStack.from_list([""])
+    plain = dmd2_run_update(engine, batch, _dummy_loss)
+    assert plain["metrics"]["r2v/batch_r2v_samples"] == [0.0]
+    assert plain["metrics"]["r2v/batch_t2va_samples"] == [1.0]
+    assert plain["metrics"]["r2v/rank_ref_rows_mean"] == [0.0]
+    assert out["metrics"]["r2v/rank_rows_max"][0] == plain["metrics"]["r2v/rank_rows_max"][0] + 4
 
     # Verify AnyFlowCarrySlot serializes refs + ref_digest cleanly and changes SHA-256 on tampering.
     refs = Magi2References(images=[torch.randn((48, 1, 2, 2))], audios=[torch.randn((4, 64))], audio_parents=[-1])
@@ -459,6 +536,7 @@ def test_dmd2_fake_update_ratio_5_and_r2v_carry_digest():
 
 def test_section7_recovery_checkpoint_sentinel_and_resume_precedence(tmp_path: Path):
     """Verify §7 temp recovery ckpt (interval + SIGTERM), COMPLETED.json sentinel, and auto-resume."""
+
     class _ConcreteTrainer(PolicyGradientDiffusionTrainerV1):
         def on_step_end(self):
             return
@@ -534,6 +612,8 @@ def test_section7_recovery_checkpoint_sentinel_and_resume_precedence(tmp_path: P
     trainer._load_checkpoint()
     assert trainer.global_steps == 137
     assert loaded_calls[-1].endswith(os.path.join("recovery_step_137", "actor"))
+
+
 def _gloo_mixed_t2va_r2v_worker(rank: int, world_size: int, init_file: str, out_path: str) -> None:
     import numpy as np
     import torch.distributed as dist
@@ -541,16 +621,20 @@ def _gloo_mixed_t2va_r2v_worker(rank: int, world_size: int, init_file: str, out_
     dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
     try:
         from tensordict import TensorDict
+        from verl.utils.logger.metric import reduce_metrics
+        from verl.utils.tensor.torch_functional import allgather_dict_into_dict
 
         from verl_omni.pipelines.magi2_dmd2.raw_prompt import (
             Magi2OnlineTextEncoder,
             Magi2ReferenceVAEEncoder,
+            _init_node_local_group_if_needed,
             resolve_batch_conditions,
         )
-        from verl_omni.pipelines.magi2_dmd2.sequence import Magi2References
+        from verl_omni.pipelines.magi2_dmd2.sequence import Magi2References, rank_workload_metrics
 
-        node_group = dist.new_group(ranks=list(range(world_size)))
-        is_owner = rank == 0
+        os.environ.update(RAY_LOCAL_WORLD_SIZE=str(world_size), SLURM_NTASKS_PER_NODE="1", SLURM_LOCALID="0")
+        node_group, src, is_owner = _init_node_local_group_if_needed()
+        assert dist.get_world_size(node_group) == world_size and src == 0 and is_owner == (rank == 0)
 
         class _NodeTextEnc:
             def encode(self, prompt: str, groups=None):
@@ -615,6 +699,24 @@ def _gloo_mixed_t2va_r2v_worker(rank: int, world_size: int, init_file: str, out_
             "ref_val": float(refs_list[0].images[0].mean().item()) if refs_list[0] is not None else 0.0,
             "digest": digests[0],
         }
+        seq = Magi2Sequence(
+            Magi2GenerationConfig(), grid=(1, 1, 1), audio_len=1, text=embeds[0], refs=refs_list[0], device="cpu"
+        )
+        local = rank_workload_metrics([(seq.valid, seq.ref_rows), (6, 0)])
+        reduced = reduce_metrics(allgather_dict_into_dict(local, group=node_group))
+        assert reduced["r2v/batch_r2v_samples"] == 0.5
+        assert reduced["r2v/batch_t2va_samples"] == 1.5
+        assert reduced["r2v/rank_ref_rows_mean"] == 2 and reduced["r2v/rank_ref_rows_max"] == 4
+        assert reduced["r2v/rank_rows_mean"] == 14 and reduced["r2v/rank_rows_max"] == 16
+        assert reduced["r2v/rank_attention_pairs_mean"] == 104
+        assert reduced["r2v/rank_attention_pairs_max"] == 136
+
+        # A cached rank must still join the VAE collective for its uncached neighbor.
+        if rank == 0:
+            cached = Magi2References(images=[torch.ones(4, 1, 2, 2)])
+            mb["ref_latents"] = NonTensorStack.from_list([cached])
+        _, _, mixed, _ = resolve_batch_conditions(engine, mb, torch.device("cpu"))
+        assert mixed[0].images[0].mean().item() == float(rank + 1)
         Path(f"{out_path}.{rank}.json").write_text(json.dumps(result), encoding="utf-8")
     finally:
         dist.destroy_process_group()

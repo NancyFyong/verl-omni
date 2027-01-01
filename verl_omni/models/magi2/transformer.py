@@ -29,16 +29,17 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig
+from verl.utils.distributed.device import get_device_name, get_torch_device, is_cuda_available
 
 from verl_omni.models.magi2.attention import attention_with_sinks
+from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_rope_bands
+from verl_omni.models.magi2.projections import project_by_modality, project_tp_linear
 from verl_omni.models.magi2.selective_recompute import (
     OuterReplayCache,
     maybe_pop_expert_output,
     maybe_store_expert_output,
     resolve_selective_recompute_config,
 )
-from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_rope_bands
-from verl_omni.models.magi2.projections import project_by_modality, project_tp_linear
 from verl_omni.pipelines.non_diffusers_model_base import NonDiffusersModelBase
 
 
@@ -132,6 +133,20 @@ class _Attention(nn.Module):
 
 
 def _swiglu(gate_up: torch.Tensor) -> torch.Tensor:
+    if (
+        os.environ.get("MAGI2_FUSED_SWIGLU") == "1"
+        and gate_up.is_cuda
+        and torch.version.hip is None
+        and gate_up.dtype == torch.bfloat16
+        and gate_up.ndim == 2
+        and gate_up.size(1) % 2 == 0
+        and gate_up.numel()
+        and gate_up.is_contiguous()
+    ):
+        from verl_omni.models.magi2.swiglu7 import fused_swiglu7
+
+        return fused_swiglu7(gate_up)
+
     gate, up = gate_up.float().chunk(2, dim=-1)
     gate = gate.clamp(max=7)
     return (gate * (1.702 * gate).sigmoid() * (up.clamp(-7, 7) + 1)).to(gate_up.dtype)
@@ -302,9 +317,9 @@ class _ChunkedMHCPreCombine(torch.autograd.Function):
         out = torch.empty((total, streams.size(2)), device=streams.device, dtype=streams.dtype)
         for start in range(0, total, ctx.chunk_rows):
             end = min(start + ctx.chunk_rows, total)
-            out[start:end] = torch.einsum(
-                "tn,tnc->tc", pre_weight[start:end].float(), streams[start:end].float()
-            ).to(streams.dtype)
+            out[start:end] = torch.einsum("tn,tnc->tc", pre_weight[start:end].float(), streams[start:end].float()).to(
+                streams.dtype
+            )
         return out
 
     @staticmethod
@@ -357,16 +372,16 @@ class _ChunkedMHCCombine(torch.autograd.Function):
         if not any(needs):
             return None, None, None, None, None
         tensors = (streams, branch, post, mix)
-        g_out = [torch.empty_like(t) if n else None for t, n in zip(tensors, needs)]
+        g_out = [torch.empty_like(t) if n else None for t, n in zip(tensors, needs, strict=True)]
         total = streams.size(0)
         for start in range(0, total, ctx.chunk_rows):
             end = min(start + ctx.chunk_rows, total)
             with torch.enable_grad():
-                slices = [t[start:end].detach().requires_grad_(n) for t, n in zip(tensors, needs)]
+                slices = [t[start:end].detach().requires_grad_(n) for t, n in zip(tensors, needs, strict=True)]
                 st_c, br_c, po_c, mi_c = slices
                 res_c = torch.bmm(mi_c.float(), st_c.float())
                 y_c = (res_c + po_c.float().unsqueeze(-1) * br_c.float().unsqueeze(-2)).to(streams.dtype)
-                req = [s for s, n in zip(slices, needs) if n]
+                req = [s for s, n in zip(slices, needs, strict=True) if n]
                 grads = torch.autograd.grad(y_c, req, grad_out[start:end])
             g_idx = 0
             for i, n in enumerate(needs):
@@ -380,7 +395,7 @@ _APPLIED_MEM_FRACTION: dict[int, float] = {}
 
 
 def _maybe_apply_gpu_mem_fraction(device: torch.device) -> None:
-    if device.type != "cuda":
+    if not is_cuda_available or device.type != get_device_name():
         return
     raw = os.environ.get("MAGI2_GPU_MEM_FRACTION", "").strip()
     if not raw:
@@ -388,16 +403,32 @@ def _maybe_apply_gpu_mem_fraction(device: torch.device) -> None:
     frac = float(raw)
     if not (0.0 < frac <= 1.0):
         return
-    idx = device.index if device.index is not None else torch.cuda.current_device()
+    gpu = get_torch_device()
+    idx = device.index if device.index is not None else gpu.current_device()
     if _APPLIED_MEM_FRACTION.get(idx) == frac:
         return
-    torch.cuda.set_per_process_memory_fraction(frac, idx)
+    gpu.set_per_process_memory_fraction(frac, idx)
     _APPLIED_MEM_FRACTION[idx] = frac
 
 
 def _mhc_combine_chunk_rows() -> int:
     raw = os.environ.get("MAGI2_MHC_COMBINE_CHUNK_ROWS", "0").strip()
     return max(0, int(raw)) if raw else 0
+
+
+def _fuse_mhc(streams: torch.Tensor) -> bool:
+    return (
+        not torch.is_grad_enabled()
+        and os.environ.get("MAGI2_FUSED_MHC") == "1"
+        and os.environ.get("MAGI2_CKPT_BLOCK_SIZE", "1") == "1"
+        and streams.is_cuda
+        and torch.version.hip is None
+        and not torch.is_autocast_enabled()
+        and streams.dtype == torch.bfloat16
+        and streams.shape[1:] == (4, 6144)
+        and streams.size(0) > 0
+        and streams.is_contiguous()
+    )
 
 
 class _HyperConnection(nn.Module):
@@ -412,7 +443,11 @@ class _HyperConnection(nn.Module):
         n = self.streams
         chunk_rows = _mhc_combine_chunk_rows()
         flat = streams.flatten(1)
-        z = _ChunkedRmsFp32.apply(flat, chunk_rows) if (chunk_rows > 0 and flat.size(0) > chunk_rows) else _rms_fp32(flat)
+        z = (
+            _ChunkedRmsFp32.apply(flat, chunk_rows)
+            if (chunk_rows > 0 and flat.size(0) > chunk_rows)
+            else _rms_fp32(flat)
+        )
         coeffs = project_by_modality(self.proj, z, order.counts, self.groups) + self.bias
         pre, post, res = coeffs.split((n, n, n * n), dim=-1)
         mix = res.unflatten(-1, (n, n)).softmax(dim=-1) + 1e-12
@@ -423,6 +458,10 @@ class _HyperConnection(nn.Module):
         pre_w = pre.sigmoid().to(dtype)
         if chunk_rows > 0 and streams.size(0) > chunk_rows:
             combined = _ChunkedMHCPreCombine.apply(pre_w, streams, chunk_rows)
+        elif _fuse_mhc(streams):
+            from verl_omni.models.magi2.mhc import pre_mix
+
+            combined = pre_mix(streams, pre_w)
         else:
             combined = torch.einsum("tn,tnc->tc", pre_w.float(), streams.float()).to(dtype)
         return combined, (2 * post.sigmoid()).to(dtype), mix.to(dtype)
@@ -432,7 +471,12 @@ class _HyperConnection(nn.Module):
         chunk_rows = _mhc_combine_chunk_rows()
         if chunk_rows > 0 and streams.size(0) > chunk_rows:
             return _ChunkedMHCCombine.apply(streams, branch, post, mix, chunk_rows)
+        # Keep bmm: its four-stream reduction order can change with the token count.
         residual = torch.bmm(mix.float(), streams.float())
+        if _fuse_mhc(streams) and branch.dtype == post.dtype == streams.dtype and residual.dtype == torch.float32:
+            from verl_omni.models.magi2.mhc import post_mix
+
+            return post_mix(residual, branch, post)
         return (residual + post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)).to(streams.dtype)
 
 

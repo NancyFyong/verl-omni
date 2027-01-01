@@ -3353,6 +3353,7 @@ class AnyFlow2Loss(DiffusionLossFn):
     def compute_loss(
         cls, *, loss: torch.Tensor, metrics: dict[str, Any] | None = None
     ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Preserve the loss graph and default the logging metric to a detached value."""
         out_metrics = dict(metrics or {})
         out_metrics.setdefault("anyflow/loss", loss.detach())
         return loss, out_metrics

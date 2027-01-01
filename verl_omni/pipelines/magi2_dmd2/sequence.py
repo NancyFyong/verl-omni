@@ -62,6 +62,7 @@ __all__ = [
     "Magi2References",
     "Magi2Sequence",
     "get_coords",
+    "rank_workload_metrics",
     "resolve_clip_geometry",
     "sinusoidal_embedding_1d",
     "to_4axis",
@@ -92,9 +93,7 @@ class Magi2References:
             )
         for parent in self.audio_parents:
             if parent != -1 and not (0 <= parent < len(self.videos)):
-                raise ValueError(
-                    f"Magi2References audio_parent {parent} out of range for {len(self.videos)} video(s)."
-                )
+                raise ValueError(f"Magi2References audio_parent {parent} out of range for {len(self.videos)} video(s).")
 
     @property
     def has_refs(self) -> bool:
@@ -392,6 +391,24 @@ def _build_multimodal_coords(
         t, h, w = video.shape[1:]
         add(get_coords((t, h, w), (t, h, w), t0 + clock.video_positions(t, ref_fps), device), group)
     return coords
+
+
+def rank_workload_metrics(lengths: list[tuple[int, int]], prefix: str = "r2v") -> dict[str, list[float]]:
+    """Summarize (valid, reference) row counts for one DP rank before the existing metrics gather."""
+    r2v = sum(ref > 0 for _, ref in lengths)
+    metrics = {
+        f"{prefix}/batch_r2v_samples": [float(r2v)],
+        f"{prefix}/batch_t2va_samples": [float(len(lengths) - r2v)],
+    }
+    # Each sequence runs separately. The attention proxy is sum(L_i**2), not sum(L_i)**2.
+    for name, value in (
+        ("rows", sum(valid for valid, _ in lengths)),
+        ("ref_rows", sum(ref for _, ref in lengths)),
+        ("attention_pairs", sum(valid * valid for valid, _ in lengths)),
+    ):
+        metrics[f"{prefix}/rank_{name}_mean"] = [float(value)]
+        metrics[f"{prefix}/rank_{name}_max"] = [float(value)]
+    return metrics
 
 
 class Magi2Sequence:

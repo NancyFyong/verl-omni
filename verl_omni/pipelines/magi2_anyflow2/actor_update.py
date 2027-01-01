@@ -20,6 +20,7 @@ import json
 import math
 import os
 from collections import defaultdict
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -38,6 +39,7 @@ from verl_omni.pipelines.magi2_dmd2.sequence import (
     Magi2GenerationConfig,
     Magi2References,
     Magi2Sequence,
+    rank_workload_metrics,
     resolve_clip_geometry,
 )
 
@@ -360,6 +362,8 @@ def ensure_fake_optimizer(engine: Any, data: TensorDict) -> None:
         tu.get_non_tensor_data(data, "anyflow_fake_score_weight_decay", default=engine.optimizer_config.weight_decay)
     )
     config = replace(engine.optimizer_config, lr=lr, betas=betas, weight_decay=weight_decay)
+    # PEFT switches LoRA, but the engine also returns any trainable readouts.
+    _set_readout_grad_role(engine, None)
     lora_params = engine._active_adapter_trainable_params("fake")
     _set_readout_grad_role(engine, "fake")
     fake_params = list(lora_params) + _role_readout_params(engine, "fake")
@@ -453,7 +457,7 @@ def _as_str_list(raw: Any, batch_size: int, prefix: str) -> list[str]:
         return [str(vals)]
     if isinstance(raw, str):
         return [raw]
-    if isinstance(raw, (list, tuple)):
+    if isinstance(raw, list | tuple):
         return [str(x) for x in raw]
     return [str(raw)]
 
@@ -612,10 +616,12 @@ def run_actor_update(
     dm_active = iteration >= cfg["dtr_warmup_iters"]
     dtr_iter_arg = 200 if dm_active else 0
 
+    lengths = []
     for lid, slot in lane_items:
         seq = Magi2Sequence(
             gen_cfg, grid=slot.grid, audio_len=slot.audio_len, text=slot.text, refs=slot.refs, device=device
         )
+        lengths.append((seq.valid, seq.ref_rows))
         q = _sample_interior_raw(slot.next_step, student_rng, grid_restricted=cfg["grid_restricted"])
         valid = (
             torch.ones(seq.video_rows, dtype=torch.bool, device=device),
@@ -689,6 +695,7 @@ def run_actor_update(
     state.pending_settings = cfg
 
     metrics_out = {name: list(values) for name, values in metrics.items() if values}
+    metrics_out.update(rank_workload_metrics(lengths))
     return {"loss": list(metrics_out.get("anyflow/student_loss", [0.0])), "metrics": metrics_out, "model_output": None}
 
 
@@ -728,6 +735,7 @@ def after_optimizer_step(engine: Any, data: TensorDict) -> dict[str, list[float]
     fake_starts = 0
     num_lanes = len(fake_pool)
     fake_losses: list[float] = []
+    lengths = []
 
     engine.aux_optimizers["fake"].zero_grad(set_to_none=True)
     for idx, entry in enumerate(fake_pool):
@@ -756,6 +764,7 @@ def after_optimizer_step(engine: Any, data: TensorDict) -> dict[str, list[float]
         seq = Magi2Sequence(
             gen_cfg, grid=slot.grid, audio_len=slot.audio_len, text=slot.text, refs=slot.refs, device=device
         )
+        lengths.append((seq.valid, seq.ref_rows))
         q = _sample_interior_raw(slot.next_step, fake_rng, grid_restricted=cfg["grid_restricted"])
         tau = _sample_interior_raw(slot.next_step, fake_rng, grid_restricted=cfg["grid_restricted"])
         noise_seed = int(torch.randint(0, (1 << 62), (1,), generator=fake_rng).item())
@@ -773,14 +782,18 @@ def after_optimizer_step(engine: Any, data: TensorDict) -> dict[str, list[float]
             with torch.no_grad(), engine.use_adapter("default"):
                 return _make_predictor(engine, _seq, role="default", device=device)(rows, times, queries)
 
-        def fake_train_pred(rows, times, queries, _seq=seq):
-            with engine.use_adapter("fake"):
+        # Switch only after the student call, and keep fake active through checkpoint replay.
+        with ExitStack() as stack:
+
+            def fake_train_pred(rows, times, queries, _seq=seq, _stack=stack):
+                _stack.enter_context(engine.use_adapter("fake"))
+                _stack.callback(_set_readout_grad_role, engine, "default")
                 _set_readout_grad_role(engine, "fake")
                 return _make_predictor(engine, _seq, role="fake", device=device)(rows, times, queries)
 
-        fake_loss, carry = interval.fake_loss(updated_student_pred, fake_train_pred, tau=tau, noise=noise)
-        _ensure_finite_loss(fake_loss, engine, "MAGI-2 AnyFlow 2.0 fake loss is non-finite.")
-        (fake_loss / float(max(num_lanes, 1))).backward()
+            fake_loss, carry = interval.fake_loss(updated_student_pred, fake_train_pred, tau=tau, noise=noise)
+            _ensure_finite_loss(fake_loss, engine, "MAGI-2 AnyFlow 2.0 fake loss is non-finite.")
+            (fake_loss / float(max(num_lanes, 1))).backward()
         fake_losses.append(float(fake_loss.detach().item()))
 
         next_step = (slot.next_step + 1) % (len(RAW_GRID) - 1)
@@ -808,6 +821,7 @@ def after_optimizer_step(engine: Any, data: TensorDict) -> dict[str, list[float]
     _set_readout_grad_role(engine, "default")
 
     extra_metrics: dict[str, list[float]] = {
+        **rank_workload_metrics(lengths, prefix="r2v/fake"),
         "anyflow/fake_loss": fake_losses,
         "anyflow/fake_grad_norm": [fake_grad_norm],
         "anyflow/ema_beta": [beta],
@@ -839,7 +853,7 @@ def _compute_payload_digest(payload: dict[str, Any]) -> str:
                 h.update(str(k).encode())
                 _feed(obj[k])
             h.update(b"}")
-        elif isinstance(obj, (list, tuple)):
+        elif isinstance(obj, list | tuple):
             h.update(b"[")
             for item in obj:
                 _feed(item)
