@@ -523,3 +523,59 @@ def test_fsdp2_p1_prefetch_and_b1_parity_gloo(tmp_path: Path) -> None:
         assert abs(r["B1_P1"]["dx_sum"] - r["B0"]["dx_sum"]) == 0.0
         assert abs(r["B1_P1"]["grad_norm"] - r["B0"]["grad_norm"]) == 0.0
         assert r["B0"]["fwd_pref_cnt"] == 0 and r["B0"]["bwd_pref_cnt"] == 0
+
+
+@pytest.mark.parametrize("with_readout", [False, True])
+def test_mhc_chunk_and_2level_ckpt_compose_bit_exact_with_selective_recompute(
+    monkeypatch: pytest.MonkeyPatch, with_readout: bool
+) -> None:
+    """MAGI2_MHC_COMBINE_CHUNK_ROWS + MAGI2_CKPT_BLOCK_SIZE={2,4} stay bit-exact with B0 and B1 selective recompute."""
+    monkeypatch.setenv("MAGI2_CHECKPOINT_SAVE_ON_CPU", "0")
+
+    def _run(blk: int, chk: int, sel_mode: str, sel_layers: str):
+        monkeypatch.setenv("MAGI2_CKPT_BLOCK_SIZE", str(blk))
+        monkeypatch.setenv("MAGI2_MHC_COMBINE_CHUNK_ROWS", str(chk))
+        monkeypatch.setenv("MAGI2_SELECTIVE_RECOMPUTE", sel_mode)
+        monkeypatch.setenv("MAGI2_SELECTIVE_RECOMPUTE_LAYERS", sel_layers)
+        model = _build_tiny_model(seed=515)
+        model.set_adapter("default")
+        gen = torch.Generator("cpu").manual_seed(77)
+        valid = 15
+        x = torch.randn((valid, 16), generator=gen, dtype=torch.float32).requires_grad_(True)
+        text = torch.randn((3, 24), generator=gen, dtype=torch.bfloat16)
+        coords = torch.zeros((valid, 10), dtype=torch.float32)
+        coords[:, 4:7] = 1.0
+        coords[:, 7:10] = 1.0
+        coords[:, 0] = torch.arange(valid, dtype=torch.float32)
+        modality = torch.tensor([0] * 8 + [1] * 4 + [2] * 3, dtype=torch.long)
+        time_features = torch.randn((valid, 16), generator=gen, dtype=torch.float32)
+        grad_out = torch.randn((valid, 16), generator=gen, dtype=torch.float32)
+        if with_readout:
+            rq = torch.randn((valid, 16), generator=gen, dtype=torch.float32)
+            out = model(x, text, coords, modality, time_features, valid, readout_queries=rq)
+        else:
+            out = model(x, text, coords, modality, time_features, valid)
+        (out * grad_out).sum().backward()
+        for c in getattr(model, "_last_selective_caches", []):
+            c.assert_drained()
+        grads = {
+            n: p.grad.detach().clone()
+            for n, p in model.named_parameters()
+            if ".lora_" in n and ".default." in n and p.grad is not None
+        }
+        return out.detach().clone(), x.grad.detach().clone(), grads
+
+    ref_out, ref_dx, ref_grads = _run(1, 0, "none", "all")
+    for blk, chk, mode, layers in (
+        (1, 4, "none", "all"),
+        (2, 4, "none", "all"),
+        (4, 4, "none", "all"),
+        (2, 4, "experts", "all"),
+        (4, 4, "experts", "all"),
+        (2, 4, "experts", "1"),
+    ):
+        out, dx, grads = _run(blk, chk, mode, layers)
+        assert torch.equal(out, ref_out), f"out diff blk={blk} chk={chk} mode={mode}"
+        assert torch.equal(dx, ref_dx), f"dx diff blk={blk} chk={chk} mode={mode}"
+        for k, g_ref in ref_grads.items():
+            assert torch.equal(grads[k], g_ref), f"grad diff {k} blk={blk} chk={chk} mode={mode}"

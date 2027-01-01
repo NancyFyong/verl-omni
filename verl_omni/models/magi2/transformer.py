@@ -20,6 +20,7 @@ The module names and mixed-precision tensor layout match the 482B checkpoint.
 FSDP owns actor sharding. One forward consumes the entire valid sequence.
 """
 
+import os
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 
@@ -261,6 +262,144 @@ class _MoE(nn.Module):
         return routed + (shared + specific)
 
 
+class _ChunkedRmsFp32(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, chunk_rows: int) -> torch.Tensor:
+        ctx.chunk_rows = int(chunk_rows)
+        ctx.save_for_backward(x)
+        total = x.size(0)
+        out = torch.empty(x.shape, device=x.device, dtype=torch.float32)
+        for start in range(0, total, ctx.chunk_rows):
+            end = min(start + ctx.chunk_rows, total)
+            xc = x[start:end].float()
+            out[start:end] = xc * torch.rsqrt(xc.square().mean(dim=-1, keepdim=True) + 1e-6)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (x,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        g_x = torch.empty_like(x)
+        total = x.size(0)
+        for start in range(0, total, ctx.chunk_rows):
+            end = min(start + ctx.chunk_rows, total)
+            with torch.enable_grad():
+                xc = x[start:end].detach().requires_grad_(True)
+                xf = xc.float()
+                yc = xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6)
+                (gx_c,) = torch.autograd.grad(yc, (xc,), grad_out[start:end])
+            g_x[start:end] = gx_c
+        return g_x, None
+
+
+class _ChunkedMHCPreCombine(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, pre_weight: torch.Tensor, streams: torch.Tensor, chunk_rows: int) -> torch.Tensor:
+        ctx.chunk_rows = int(chunk_rows)
+        ctx.save_for_backward(pre_weight, streams)
+        total = streams.size(0)
+        out = torch.empty((total, streams.size(2)), device=streams.device, dtype=streams.dtype)
+        for start in range(0, total, ctx.chunk_rows):
+            end = min(start + ctx.chunk_rows, total)
+            out[start:end] = torch.einsum(
+                "tn,tnc->tc", pre_weight[start:end].float(), streams[start:end].float()
+            ).to(streams.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        pre_weight, streams = ctx.saved_tensors
+        need_pre, need_st = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_pre or need_st):
+            return None, None, None
+        g_pre = torch.empty_like(pre_weight) if need_pre else None
+        g_st = torch.empty_like(streams) if need_st else None
+        total = streams.size(0)
+        for start in range(0, total, ctx.chunk_rows):
+            end = min(start + ctx.chunk_rows, total)
+            with torch.enable_grad():
+                pw_c = pre_weight[start:end].detach().requires_grad_(need_pre)
+                st_c = streams[start:end].detach().requires_grad_(need_st)
+                y_c = torch.einsum("tn,tnc->tc", pw_c.float(), st_c.float()).to(streams.dtype)
+                req = [t for t, need in ((pw_c, need_pre), (st_c, need_st)) if need]
+                grads = torch.autograd.grad(y_c, req, grad_out[start:end])
+            idx = 0
+            if need_pre:
+                g_pre[start:end] = grads[idx]
+                idx += 1
+            if need_st:
+                g_st[start:end] = grads[idx]
+        return g_pre, g_st, None
+
+
+class _ChunkedMHCCombine(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, streams: torch.Tensor, branch: torch.Tensor, post: torch.Tensor, mix: torch.Tensor, chunk_rows: int
+    ) -> torch.Tensor:
+        ctx.chunk_rows = int(chunk_rows)
+        ctx.save_for_backward(streams, branch, post, mix)
+        total = streams.size(0)
+        out = torch.empty_like(streams)
+        for start in range(0, total, ctx.chunk_rows):
+            end = min(start + ctx.chunk_rows, total)
+            residual = torch.bmm(mix[start:end].float(), streams[start:end].float())
+            out[start:end] = (
+                residual + post[start:end].float().unsqueeze(-1) * branch[start:end].float().unsqueeze(-2)
+            ).to(streams.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        streams, branch, post, mix = ctx.saved_tensors
+        needs = ctx.needs_input_grad[:4]
+        if not any(needs):
+            return None, None, None, None, None
+        tensors = (streams, branch, post, mix)
+        g_out = [torch.empty_like(t) if n else None for t, n in zip(tensors, needs)]
+        total = streams.size(0)
+        for start in range(0, total, ctx.chunk_rows):
+            end = min(start + ctx.chunk_rows, total)
+            with torch.enable_grad():
+                slices = [t[start:end].detach().requires_grad_(n) for t, n in zip(tensors, needs)]
+                st_c, br_c, po_c, mi_c = slices
+                res_c = torch.bmm(mi_c.float(), st_c.float())
+                y_c = (res_c + po_c.float().unsqueeze(-1) * br_c.float().unsqueeze(-2)).to(streams.dtype)
+                req = [s for s, n in zip(slices, needs) if n]
+                grads = torch.autograd.grad(y_c, req, grad_out[start:end])
+            g_idx = 0
+            for i, n in enumerate(needs):
+                if n:
+                    g_out[i][start:end] = grads[g_idx]
+                    g_idx += 1
+        return g_out[0], g_out[1], g_out[2], g_out[3], None
+
+
+_APPLIED_MEM_FRACTION: dict[int, float] = {}
+
+
+def _maybe_apply_gpu_mem_fraction(device: torch.device) -> None:
+    if device.type != "cuda":
+        return
+    raw = os.environ.get("MAGI2_GPU_MEM_FRACTION", "").strip()
+    if not raw:
+        return
+    frac = float(raw)
+    if not (0.0 < frac <= 1.0):
+        return
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    if _APPLIED_MEM_FRACTION.get(idx) == frac:
+        return
+    torch.cuda.set_per_process_memory_fraction(frac, idx)
+    _APPLIED_MEM_FRACTION[idx] = frac
+
+
+def _mhc_combine_chunk_rows() -> int:
+    raw = os.environ.get("MAGI2_MHC_COMBINE_CHUNK_ROWS", "0").strip()
+    return max(0, int(raw)) if raw else 0
+
+
 class _HyperConnection(nn.Module):
     def __init__(self, cfg: Magi2Architecture, groups: int):
         super().__init__()
@@ -271,7 +410,9 @@ class _HyperConnection(nn.Module):
 
     def forward(self, streams: torch.Tensor, order: _ModalityOrder) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         n = self.streams
-        z = _rms_fp32(streams.flatten(1))
+        chunk_rows = _mhc_combine_chunk_rows()
+        flat = streams.flatten(1)
+        z = _ChunkedRmsFp32.apply(flat, chunk_rows) if (chunk_rows > 0 and flat.size(0) > chunk_rows) else _rms_fp32(flat)
         coeffs = project_by_modality(self.proj, z, order.counts, self.groups) + self.bias
         pre, post, res = coeffs.split((n, n, n * n), dim=-1)
         mix = res.unflatten(-1, (n, n)).softmax(dim=-1) + 1e-12
@@ -279,11 +420,18 @@ class _HyperConnection(nn.Module):
             mix = mix / (mix.sum(dim=-2, keepdim=True) + 1e-12)
             mix = mix / (mix.sum(dim=-1, keepdim=True) + 1e-12)
         dtype = streams.dtype
-        combined = torch.einsum("tn,tnc->tc", pre.sigmoid().to(dtype).float(), streams.float()).to(dtype)
+        pre_w = pre.sigmoid().to(dtype)
+        if chunk_rows > 0 and streams.size(0) > chunk_rows:
+            combined = _ChunkedMHCPreCombine.apply(pre_w, streams, chunk_rows)
+        else:
+            combined = torch.einsum("tn,tnc->tc", pre_w.float(), streams.float()).to(dtype)
         return combined, (2 * post.sigmoid()).to(dtype), mix.to(dtype)
 
     @staticmethod
     def combine(streams: torch.Tensor, branch: torch.Tensor, post: torch.Tensor, mix: torch.Tensor) -> torch.Tensor:
+        chunk_rows = _mhc_combine_chunk_rows()
+        if chunk_rows > 0 and streams.size(0) > chunk_rows:
+            return _ChunkedMHCCombine.apply(streams, branch, post, mix, chunk_rows)
         residual = torch.bmm(mix.float(), streams.float())
         return (residual + post.float().unsqueeze(-1) * branch.float().unsqueeze(-2)).to(streams.dtype)
 
@@ -460,6 +608,7 @@ class Magi2ForTraining(NonDiffusersModelBase):
         for text position, three spatial/temporal coordinates, grid shape and
         reference grid shape. text has one feature row per valid text token.
         """
+        _maybe_apply_gpu_mem_fraction(x.device)
         if not 0 < valid <= min(x.size(0), coords.size(0), modality.size(0), time_features.size(0)):
             raise ValueError("MAGI-2 requires x, coords, modality and time_features to cover all valid rows")
         order = _ModalityOrder.from_labels(modality[:valid])
@@ -475,10 +624,11 @@ class Magi2ForTraining(NonDiffusersModelBase):
         del hidden
         # A layer checkpoint still saves all four residual streams (over 2 GiB
         # at 540p). Support full (1), strided (e.g. 2 = 50% GPU / 50% CPU on GB300), or none (0).
-        import os
-
         offload_stride = int(os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE", "1"))
-        if os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU", "1") == "0" and "MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE" not in os.environ:
+        if (
+            os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU", "1") == "0"
+            and "MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE" not in os.environ
+        ):
             offload_stride = 0
         grad_ckpt_active = self.gradient_checkpointing and torch.is_grad_enabled()
         can_offload = grad_ckpt_active and offload_stride > 0
@@ -490,18 +640,64 @@ class Magi2ForTraining(NonDiffusersModelBase):
         )
         moe_rank_map = {idx: pos for pos, idx in enumerate(moe_indices)}
         active_caches: list[OuterReplayCache] = []
-        for layer_idx, layer in enumerate(self.block.layers):
-            ctx = torch.autograd.graph.save_on_cpu() if (can_offload and layer_idx % offload_stride == 0) else nullcontext()
-            ckpt_kwargs: dict[str, object] = {}
-            if sel_cfg is not None and sel_cfg.enabled:
-                want_exp = sel_cfg.wants_experts(layer_idx, moe_rank_map.get(layer_idx))
-                want_fla = sel_cfg.wants_flash(layer_idx) and streams.is_cuda
-                if want_exp or want_fla:
-                    cache = OuterReplayCache(layer_idx=layer_idx, cache_experts=want_exp, cache_flash=want_fla)
-                    active_caches.append(cache)
-                    ckpt_kwargs["context_fn"] = cache.context_fn
-            with ctx:
-                streams = self._checkpointed_call(layer, streams, order, trig, **ckpt_kwargs)
+        ckpt_block_size = max(1, int(os.environ.get("MAGI2_CKPT_BLOCK_SIZE", "1")))
+
+        def _ckpt_kwargs_for_layer(l_idx: int, is_cuda: bool) -> dict[str, object]:
+            if sel_cfg is None or not sel_cfg.enabled:
+                return {}
+            want_exp = sel_cfg.wants_experts(l_idx, moe_rank_map.get(l_idx))
+            want_fla = sel_cfg.wants_flash(l_idx) and is_cuda
+            if not (want_exp or want_fla):
+                return {}
+            cache = OuterReplayCache(layer_idx=l_idx, cache_experts=want_exp, cache_flash=want_fla)
+            active_caches.append(cache)
+            return {"context_fn": cache.context_fn}
+
+        if ckpt_block_size > 1 and grad_ckpt_active:
+            layer_pairs = list(enumerate(self.block.layers))
+            # Dummy grad tensor ensures outer use_reentrant=True attaches even when input x.requires_grad is False.
+            _grad_anchor = torch.empty((), device=streams.device, dtype=torch.float32, requires_grad=True)
+            for start in range(0, len(layer_pairs), ckpt_block_size):
+                block_layers = layer_pairs[start : start + ckpt_block_size]
+
+                def _run_layer_block(
+                    cur_streams: torch.Tensor, _anchor: torch.Tensor, _bl=block_layers
+                ) -> torch.Tensor:
+                    inner_grad = torch.is_grad_enabled()
+                    last_pos = len(_bl) - 1
+                    for pos, (l_idx, lyr) in enumerate(_bl):
+                        if inner_grad and pos < last_pos:
+                            ctx = (
+                                torch.autograd.graph.save_on_cpu()
+                                if (can_offload and l_idx % offload_stride == 0)
+                                else nullcontext()
+                            )
+                            ckpt_kwargs = _ckpt_kwargs_for_layer(l_idx, cur_streams.is_cuda)
+                            with ctx:
+                                cur_streams = self._checkpointed_call(lyr, cur_streams, order, trig, **ckpt_kwargs)
+                        else:
+                            cur_streams = lyr(cur_streams, order, trig)
+                    return cur_streams
+
+                outer_ctx = (
+                    torch.autograd.graph.save_on_cpu()
+                    if (can_offload and start % offload_stride == 0)
+                    else nullcontext()
+                )
+                with outer_ctx:
+                    streams = torch.utils.checkpoint.checkpoint(
+                        _run_layer_block, streams, _grad_anchor, use_reentrant=True
+                    )
+        else:
+            for layer_idx, layer in enumerate(self.block.layers):
+                ctx = (
+                    torch.autograd.graph.save_on_cpu()
+                    if (can_offload and layer_idx % offload_stride == 0)
+                    else nullcontext()
+                )
+                ckpt_kwargs = _ckpt_kwargs_for_layer(layer_idx, streams.is_cuda)
+                with ctx:
+                    streams = self._checkpointed_call(layer, streams, order, trig, **ckpt_kwargs)
         self._last_selective_caches = active_caches
         with torch.autograd.graph.save_on_cpu() if can_offload else nullcontext():
             if readout_queries is None:
