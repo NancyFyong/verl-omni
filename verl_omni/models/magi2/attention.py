@@ -19,6 +19,8 @@ from typing import Any
 
 import torch
 
+from verl_omni.models.magi2.selective_recompute import maybe_pop_flash_output, maybe_store_flash_output
+
 
 class _FlashWithSinks(torch.autograd.Function):
     """Use the native rollout's BF16 rounding and differentiate its sink softmax."""
@@ -35,19 +37,24 @@ class _FlashWithSinks(torch.autograd.Function):
         version = resolve_vllm_flash_attn_version(requested)
         length = q.size(0)
         bounds = torch.arange(0, 2 * length, length, dtype=torch.int32, device=q.device)
-        out, lse = vllm_flash_attn_varlen_with_lse(
-            q,
-            k,
-            v,
-            cu_seqlens_q=bounds,
-            cu_seqlens_k=bounds,
-            max_seqlen_q=length,
-            max_seqlen_k=length,
-            softmax_scale=q.size(-1) ** -0.5,
-            deterministic=True,
-            fa_version=version,
-            num_splits=1 if version in (3, 4) else 0,
-        )
+        cached = maybe_pop_flash_output()
+        if cached is not None:
+            out, lse = cached
+        else:
+            out, lse = vllm_flash_attn_varlen_with_lse(
+                q,
+                k,
+                v,
+                cu_seqlens_q=bounds,
+                cu_seqlens_k=bounds,
+                max_seqlen_q=length,
+                max_seqlen_k=length,
+                softmax_scale=q.size(-1) ** -0.5,
+                deterministic=True,
+                fa_version=version,
+                num_splits=1 if version in (3, 4) else 0,
+            )
+            maybe_store_flash_output(out, lse)
         result = (out.float() * (lse.T - sinks).sigmoid().unsqueeze(-1)).to(q.dtype)
         # The zero-valued sink contributes to the softmax denominator and the
         # saved output. Scaling the incoming gradient alone would miss dLSE/dQ,K.

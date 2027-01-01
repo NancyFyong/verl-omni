@@ -681,6 +681,9 @@ class PolicyGradientDiffusionTrainerV1(ProfileWindowMixin, ABC):
                         with marked_timer("save_recovery_checkpoint", self.timing_raw, color="yellow"):
                             self._save_checkpoint(kind="recovery")
                         did_save_checkpoint = True
+                    metrics["timing/dmd_ckpt_s"] = float(
+                        self.timing_raw.get("save_checkpoint", self.timing_raw.get("save_recovery_checkpoint", 0.0))
+                    )
                     self.on_step_end()
                     self._on_profiling_step_end()
                     metrics.update(self._consume_sync_metrics())

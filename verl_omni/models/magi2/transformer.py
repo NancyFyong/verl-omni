@@ -30,6 +30,12 @@ from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig
 
 from verl_omni.models.magi2.attention import attention_with_sinks
+from verl_omni.models.magi2.selective_recompute import (
+    OuterReplayCache,
+    maybe_pop_expert_output,
+    maybe_store_expert_output,
+    resolve_selective_recompute_config,
+)
 from verl_omni.models.magi2.config import Magi2Architecture, Magi2Experts, magi2_rope_bands
 from verl_omni.models.magi2.projections import project_by_modality, project_tp_linear
 from verl_omni.pipelines.non_diffusers_model_base import NonDiffusersModelBase
@@ -175,6 +181,9 @@ class _RoutedExperts(nn.Module):
         )
 
     def _mix_experts(self, tokens: torch.Tensor, head: int) -> torch.Tensor:
+        cached = maybe_pop_expert_output()
+        if cached is not None:
+            return cached
         cfg = self.cfg
         bank = slice(head * cfg.count, (head + 1) * cfg.count)
         scores = F.linear(tokens.float(), self.router.weight[bank]).sigmoid()
@@ -187,7 +196,9 @@ class _RoutedExperts(nn.Module):
         gate_up = F.grouped_mm(inputs, self.W_gate_up[bank].transpose(1, 2), offs=offsets)
         values = F.grouped_mm(_swiglu(gate_up), self.W_down[bank].transpose(1, 2), offs=offsets)
         by_token = values[order.argsort()].view(tokens.size(0), cfg.top_k, -1)
-        return (by_token.float() * probabilities.unsqueeze(-1)).sum(dim=1).to(tokens.dtype)
+        out = (by_token.float() * probabilities.unsqueeze(-1)).sum(dim=1).to(tokens.dtype)
+        maybe_store_expert_output(out)
+        return out
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # A single full-sequence FP32 gate would take 46 GiB at 540p. Checkpoint
@@ -469,11 +480,29 @@ class Magi2ForTraining(NonDiffusersModelBase):
         offload_stride = int(os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE", "1"))
         if os.environ.get("MAGI2_CHECKPOINT_SAVE_ON_CPU", "1") == "0" and "MAGI2_CHECKPOINT_SAVE_ON_CPU_STRIDE" not in os.environ:
             offload_stride = 0
-        can_offload = self.gradient_checkpointing and torch.is_grad_enabled() and offload_stride > 0
+        grad_ckpt_active = self.gradient_checkpointing and torch.is_grad_enabled()
+        can_offload = grad_ckpt_active and offload_stride > 0
+        moe_indices = [i for i, lyr in enumerate(self.block.layers) if isinstance(lyr.mlp, _MoE)]
+        sel_cfg = (
+            resolve_selective_recompute_config(num_layers=len(self.block.layers), moe_layer_indices=moe_indices)
+            if grad_ckpt_active
+            else None
+        )
+        moe_rank_map = {idx: pos for pos, idx in enumerate(moe_indices)}
+        active_caches: list[OuterReplayCache] = []
         for layer_idx, layer in enumerate(self.block.layers):
             ctx = torch.autograd.graph.save_on_cpu() if (can_offload and layer_idx % offload_stride == 0) else nullcontext()
+            ckpt_kwargs: dict[str, object] = {}
+            if sel_cfg is not None and sel_cfg.enabled:
+                want_exp = sel_cfg.wants_experts(layer_idx, moe_rank_map.get(layer_idx))
+                want_fla = sel_cfg.wants_flash(layer_idx) and streams.is_cuda
+                if want_exp or want_fla:
+                    cache = OuterReplayCache(layer_idx=layer_idx, cache_experts=want_exp, cache_flash=want_fla)
+                    active_caches.append(cache)
+                    ckpt_kwargs["context_fn"] = cache.context_fn
             with ctx:
-                streams = self._checkpointed_call(layer, streams, order, trig)
+                streams = self._checkpointed_call(layer, streams, order, trig, **ckpt_kwargs)
+        self._last_selective_caches = active_caches
         with torch.autograd.graph.save_on_cpu() if can_offload else nullcontext():
             if readout_queries is None:
                 output = self._checkpointed_call(self.post_adapter, streams, order)

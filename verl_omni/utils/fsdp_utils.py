@@ -17,6 +17,7 @@ FSDP utilities for verl-omni
 
 import json
 import logging
+import os
 from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
@@ -144,12 +145,25 @@ def apply_fsdp2(model, fsdp_kwargs, config, ignored_names: Sequence[str] = ()):
     # `set_modules_to_forward_prefetch` was introduced in PyTorch 2.5; guard with
     # `hasattr` so users on PyTorch 2.4 silently fall back to the no-prefetch
     # behavior (same as before this PR — no regression).
-    if config.get("forward_prefetch", False):
+    env_prefetch = os.environ.get("MAGI2_FSDP_PREFETCH", "").strip().lower()
+    if env_prefetch in ("1", "true", "yes", "on"):
+        enable_prefetch = True
+    elif env_prefetch in ("0", "false", "no", "off"):
+        enable_prefetch = False
+    elif env_prefetch:
+        raise ValueError(f"Invalid MAGI2_FSDP_PREFETCH={env_prefetch!r}; expected 0 or 1.")
+    else:
+        enable_prefetch = bool(config.get("forward_prefetch", False))
+
+    if enable_prefetch:
         fsdp_modules = [m for m in modules if isinstance(m, FSDPModule)]
         for i, m in enumerate(fsdp_modules):
             next_targets = fsdp_modules[i + 1 : i + 2]  # depth=1, mirrors FSDP1's forward_prefetch_limit=1
             if next_targets and hasattr(m, "set_modules_to_forward_prefetch"):
                 m.set_modules_to_forward_prefetch(next_targets)
+            prev_targets = fsdp_modules[i - 1 : i] if i > 0 else []
+            if prev_targets and hasattr(m, "set_modules_to_backward_prefetch"):
+                m.set_modules_to_backward_prefetch(prev_targets)
 
 
 @contextmanager

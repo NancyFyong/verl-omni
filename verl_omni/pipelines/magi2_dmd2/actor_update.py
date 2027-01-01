@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from collections import defaultdict
 from dataclasses import replace
 from typing import Any, Callable
@@ -246,9 +247,13 @@ def _prepare_microbatch(
     micro_idx: int,
     device: torch.device,
     allow_sample_clip_override: bool,
+    phase_timings: dict[str, float] | None = None,
 ) -> list[dict[str, Any]]:
     # Encode raw prompts + optional R2V refs once per microbatch (shared by critic, student, teacher).
+    t_enc0 = time.perf_counter()
     prompt_embeds, prompt_mask, refs_list, ref_digests = resolve_batch_conditions(engine, micro_batch, device)
+    if phase_timings is not None:
+        phase_timings["dmd_text_enc_s"] = phase_timings.get("dmd_text_enc_s", 0.0) + (time.perf_counter() - t_enc0)
     neg_embeds, neg_mask = engine._prepare_prompt_tensor(
         tu.get(micro_batch, "negative_prompt_embeds"),
         tu.get(micro_batch, "negative_prompt_embeds_mask"),
@@ -447,6 +452,7 @@ def _student_phase(
     update_index: int,
     micro_idx: int,
     device: torch.device,
+    phase_timings: dict[str, float] | None = None,
 ) -> None:
     sp_size = engine.ulysses_sequence_parallel_size
     for sample in samples:
@@ -455,6 +461,7 @@ def _student_phase(
         student_rollout_seed = _derive_seed(
             seed_base, "student_rollout", rank, update_index, micro_idx, sample["sample_idx"]
         )
+        t_resim0 = time.perf_counter()
         cur_v, cur_a, t_k_v, t_k_a = _simulate_prefix_no_grad(
             engine,
             sample["seq"],
@@ -468,6 +475,10 @@ def _student_phase(
             audio_stream="student_audio",
             device=device,
         )
+        if phase_timings is not None:
+            phase_timings["dmd_student_resim_s"] = phase_timings.get("dmd_student_resim_s", 0.0) + (
+                time.perf_counter() - t_resim0
+            )
 
         with engine.use_adapter("default"):
             v_student_v, v_student_a = sample["seq"].forward(engine.module, cur_v, t_k_v, cur_a, t_k_a)
@@ -485,9 +496,14 @@ def _student_phase(
         )
         t_v_scalar, t_a_scalar = float(t_v.item()), float(t_a.item())
 
+        t_teach0 = time.perf_counter()
         teacher_x0_v, teacher_x0_a = _teacher_endpoints(
             engine, sample, x_t_v, t_v_scalar, x_t_a, t_a_scalar, guidance_scale, cfg_norm
         )
+        if phase_timings is not None:
+            phase_timings["dmd_teacher_s"] = phase_timings.get("dmd_teacher_s", 0.0) + (
+                time.perf_counter() - t_teach0
+            )
         with torch.no_grad(), engine.use_adapter("fake"):
             v_fake_v, v_fake_a = sample["seq"].forward(engine.module, x_t_v, t_v_scalar, x_t_a, t_a_scalar)
             fake_x0_v = velocity_to_x0(x_t_v, v_fake_v, t_v_scalar)
@@ -606,9 +622,18 @@ def run_actor_update(
         steps=cfg["sim_steps"], video_shift=cfg["video_shift"], audio_shift=cfg["audio_shift"], device=device
     )
 
-    import time as _time
+    is_cuda = device.type == "cuda" and torch.cuda.is_available()
+    if is_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+    phase_timings: dict[str, float] = {
+        "dmd_text_enc_s": 0.0,
+        "dmd_fake_s": 0.0,
+        "dmd_student_s": 0.0,
+        "dmd_student_resim_s": 0.0,
+        "dmd_teacher_s": 0.0,
+    }
 
-    _t_prep0 = _time.perf_counter()
+    _t_prep0 = time.perf_counter()
     prepared_per_mb = [
         _prepare_microbatch(
             engine,
@@ -623,12 +648,15 @@ def run_actor_update(
             micro_idx=micro_idx,
             device=device,
             allow_sample_clip_override=allow_clip_override,
+            phase_timings=phase_timings,
         )
         for micro_idx, mb in enumerate(micro_batches)
     ]
-    if rank == 0:
+    prep_s = time.perf_counter() - _t_prep0
+    if rank == 0 and is_cuda:
         print(
-            f"[DMD2] update={cfg['update_index']} prepare_mb done in {_time.perf_counter() - _t_prep0:.1f}s "
+            f"[DMD2] update={cfg['update_index']} prepare_mb done in {prep_s:.1f}s "
+            f"(text_enc={phase_timings['dmd_text_enc_s']:.1f}s) "
             f"hbm_alloc={torch.cuda.memory_allocated(device) / 1024**3:.1f}GiB "
             f"peak={torch.cuda.max_memory_allocated(device) / 1024**3:.1f}GiB",
             flush=True,
@@ -641,7 +669,7 @@ def run_actor_update(
         metrics["r2v/batch_t2va_samples"].append(float(total_samples - r2v_samples))
 
     for fake_step in range(cfg["fake_update_ratio"]):
-        _t_f0 = _time.perf_counter()
+        _t_f0 = time.perf_counter()
         for micro_idx, samples in enumerate(prepared_per_mb):
             _fake_phase(
                 engine,
@@ -658,16 +686,18 @@ def run_actor_update(
                 device=device,
             )
         fake_gn = float(engine.aux_optimizer_step("fake", cfg["clip_grad"]))
+        fake_dt = time.perf_counter() - _t_f0
+        phase_timings["dmd_fake_s"] += fake_dt
         metrics["fake_score/grad_norm"].append(fake_gn)
-        if rank == 0:
+        if rank == 0 and is_cuda:
             print(
                 f"[DMD2] update={cfg['update_index']} fake_step={fake_step+1}/{cfg['fake_update_ratio']} "
-                f"in {_time.perf_counter() - _t_f0:.1f}s fake_gn={fake_gn:.4f} "
+                f"in {fake_dt:.1f}s fake_gn={fake_gn:.4f} "
                 f"peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
                 flush=True,
             )
 
-    _t_s0 = _time.perf_counter()
+    _t_s0 = time.perf_counter()
     for micro_idx, samples in enumerate(prepared_per_mb):
         _student_phase(
             engine,
@@ -686,11 +716,24 @@ def run_actor_update(
             update_index=cfg["update_index"],
             micro_idx=micro_idx,
             device=device,
+            phase_timings=phase_timings,
         )
-    if rank == 0:
+    phase_timings["dmd_student_s"] = time.perf_counter() - _t_s0
+    peak_alloc_gib = float(torch.cuda.max_memory_allocated(device) / (1024**3)) if is_cuda else 0.0
+    peak_resv_gib = float(torch.cuda.max_memory_reserved(device) / (1024**3)) if is_cuda else 0.0
+    metrics["timing/dmd_text_enc_s"].append(float(phase_timings["dmd_text_enc_s"]))
+    metrics["timing/dmd_fake_s"].append(float(phase_timings["dmd_fake_s"]))
+    metrics["timing/dmd_student_s"].append(float(phase_timings["dmd_student_s"]))
+    metrics["timing/dmd_student_resim_s"].append(float(phase_timings["dmd_student_resim_s"]))
+    metrics["timing/dmd_teacher_s"].append(float(phase_timings["dmd_teacher_s"]))
+    metrics["perf/hbm_peak_alloc_gib"].append(peak_alloc_gib)
+    metrics["perf/hbm_peak_reserved_gib"].append(peak_resv_gib)
+    if rank == 0 and is_cuda:
         print(
-            f"[DMD2] update={cfg['update_index']} student_phase done in {_time.perf_counter() - _t_s0:.1f}s "
-            f"peak={torch.cuda.max_memory_allocated(device)/1024**3:.1f}GiB",
+            f"[DMD2] update={cfg['update_index']} student_phase done in {phase_timings['dmd_student_s']:.1f}s "
+            f"(resim={phase_timings['dmd_student_resim_s']:.1f}s teacher={phase_timings['dmd_teacher_s']:.1f}s) "
+            f"fake_total={phase_timings['dmd_fake_s']:.1f}s "
+            f"peak_alloc={peak_alloc_gib:.2f}GiB peak_resv={peak_resv_gib:.2f}GiB",
             flush=True,
         )
 
